@@ -3,11 +3,17 @@ package com.example.client;
 import com.zigythebird.playeranim.animation.PlayerAnimationController;
 import com.zigythebird.playeranim.animation.PlayerRawAnimationBuilder;
 import com.zigythebird.playeranim.api.PlayerAnimationFactory;
+import com.zigythebird.playeranimcore.animation.layered.modifier.AdjustmentModifier;
+import com.zigythebird.playeranimcore.math.Vec3f;
+import net.minecraft.world.item.BowItem;
+import net.minecraft.world.item.CrossbowItem;
 import com.zigythebird.playeranimcore.animation.layered.modifier.MirrorModifier;
 import com.zigythebird.playeranimcore.animation.layered.modifier.SpeedModifier;
 import com.zigythebird.playeranimcore.enums.PlayState;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import net.minecraft.resources.Identifier;
 import com.zigythebird.playeranimcore.animation.*;
@@ -24,6 +30,8 @@ public final class ActionAnimations {
     }
 
     private static final Map<UUID, ActionState> actionStates = new LinkedHashMap<>();
+
+    private static final Map<UUID, String> loops = new HashMap<>();
 
     private ActionAnimations() {}
 
@@ -42,6 +50,18 @@ public final class ActionAnimations {
                     );
 
                     actionState.controller = controller;
+
+                    // Mientras apunta, brazos y cabeza siguen la altura de la mira.
+                    controller.addModifierLast(new AdjustmentModifier(bone -> {
+                        boolean aiming = player.isUsingItem()
+                                && (player.getUseItem().getItem() instanceof BowItem
+                                || player.getUseItem().getItem() instanceof CrossbowItem);
+                        if (!aiming || !(bone.equals("right_arm") || bone.equals("left_arm") || bone.equals("head"))) {
+                            return Optional.empty();
+                        }
+                        float pitch = (float) Math.toRadians(player.getXRot());
+                        return Optional.of(new AdjustmentModifier.PartModifier(new Vec3f(pitch, 0, 0), Vec3f.ZERO));
+                    }));
 
                     return controller;
                 }
@@ -73,6 +93,29 @@ public final class ActionAnimations {
         return DEFAULT_SPEED; // dash_left, dash_right, parry
     }
 
+
+    /** Reproduce una vez y se queda en la ultima pose (arco o ballesta tensados). */
+    static void playHold(UUID uuid, String animationName) {
+        ActionState actionState = actionStates.get(uuid);
+        if (actionState == null) return;
+        play(uuid, animationName, false, 1.0f, false); // deja los modificadores como corresponde
+        actionState.controller.triggerAnimation(PlayerRawAnimationBuilder.begin()
+                .then(Identifier.fromNamespaceAndPath("enzoland-5-mod", animationName), Animation.LoopType.HOLD_ON_LAST_FRAME)
+                .build());
+    }
+
+    /** Animaciones de trabajo de NPCs. El servidor reenvia la orden cada tanto. */
+    static void loop(UUID uuid, String name) {
+        ActionState actionState = actionStates.get(uuid);
+        if (actionState == null) return;
+        if (name.equals("stop")) {
+            if (loops.remove(uuid) != null) actionState.controller.stop();
+            return;
+        }
+        if (name.equals(loops.get(uuid)) && actionState.controller.isActive()) return;
+        loops.put(uuid, name);
+        play(uuid, name, false, 1.0f, true);
+    }
 
     static void play(UUID targetUuid, String animationName, boolean mirrored, float speed, boolean loop) {
         ActionState actionState = actionStates.get(targetUuid);

@@ -50,6 +50,8 @@ dependencies {
     //Esto es otra cosa
 	modImplementation "maven.modrinth:8BmcQJ2H:Tpz3L71y"
 
+	modImplementation "maven.modrinth:OI3FlFon:p5LKzVqY"
+
 	modImplementation "com.zigythebird.playeranim:PlayerAnimationLibFabric:1.1.10+mc.1.21.11"
 }
 

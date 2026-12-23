@@ -325,6 +325,10 @@ public class Enzoland5MODClient implements ClientModInitializer {
                 try {
                     UUID targetUuid = UUID.fromString(payload.playerUuid());
                     String action = payload.action();
+                    if (action.startsWith("loop:")) {
+                        ActionAnimations.loop(targetUuid, action.substring(5));
+                        return;
+                    }
                     if (action.startsWith("rey:")) {
                         com.example.client.rey.ReyClient.setPose(targetUuid, action.substring(4));
                         return;
@@ -641,7 +645,7 @@ public class Enzoland5MODClient implements ClientModInitializer {
                 boolean isBackDownNow = Minecraft.getInstance().options.keyDown.isDown();
                 boolean isAnyMovementKeyDown = isForwardDownNow || isBackDownNow || isLeftDownNow || isRightDownNow;
 
-                if (isAnyMovementKeyDown) {
+                if (isAnyMovementKeyDown || Minecraft.getInstance().player.isUsingItem()) {
                     float targetYaw = (float) Enzoland5CameraState.getCameraYaw();
                     lockedBodyYaw = rotateTowards(lockedBodyYaw, targetYaw, BODY_ROTATION_SPEED_DEGREES_PER_TICK);
                 }
@@ -690,6 +694,8 @@ public class Enzoland5MODClient implements ClientModInitializer {
         });
 
         ActionAnimations.register();
+
+        RangedAim.register();
     }
 
     private static List<String> splitIds(String csv) {
