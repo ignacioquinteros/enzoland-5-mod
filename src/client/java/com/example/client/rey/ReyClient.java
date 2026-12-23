@@ -14,6 +14,8 @@ import java.util.UUID;
 public final class ReyClient {
     private static final String NPC_ID = "rey";
     private static final long SPAWN_MS = 4000;
+    private static final long FADE_START_MS = 500;
+    private static final long FADE_END_MS = 2400;
 
     private record Pose(String name, long since) {}
 
@@ -53,6 +55,14 @@ public final class ReyClient {
         }
     }
 
+    /** 0 = invisible, 1 = solido. Solo cambia durante el spawn. */
+    static float spawnAlpha(UUID uuid) {
+        Pose pose = POSES.get(uuid);
+        if (pose == null || !pose.name().equals("spawn")) return 1f;
+        float t = (System.currentTimeMillis() - pose.since() - FADE_START_MS) / (float) (FADE_END_MS - FADE_START_MS);
+        return Math.max(0f, Math.min(1f, t));
+    }
+
     static String poseOf(UUID uuid) {
         Pose pose = POSES.get(uuid);
         if (pose == null) return "stand";
@@ -60,3 +70,4 @@ public final class ReyClient {
         return pose.name();
     }
 }
+ 

@@ -2,6 +2,8 @@ package com.example.client.rey;
 
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
+import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.decoration.Mannequin;
 import net.minecraft.world.phys.AABB;
@@ -22,6 +24,23 @@ public class ReyRenderer<R extends LivingEntityRenderState & GeoRenderState>
     @Override
     public void addRenderData(ReyAnimatable animatable, Mannequin entity, R renderState, float partialTick) {
         renderState.addGeckolibData(ReyAnimatable.POSE, ReyClient.poseOf(entity.getUUID()));
+        renderState.addGeckolibData(ReyAnimatable.FADING, ReyClient.spawnAlpha(entity.getUUID()) < 1f);
+    }
+
+    /** Transparencia mientras se materializa. */
+    @Override
+    public int getRenderColor(ReyAnimatable animatable, Mannequin entity, float partialTick) {
+        int color = super.getRenderColor(animatable, entity, partialTick);
+        int alpha = Math.round((color >>> 24) * ReyClient.spawnAlpha(entity.getUUID()));
+        return (alpha << 24) | (color & 0x00FFFFFF);
+    }
+
+    @Override
+    public RenderType getRenderType(R renderState, Identifier texture) {
+        if (renderState.getOrDefaultGeckolibData(ReyAnimatable.FADING, false)) {
+            return RenderTypes.entityTranslucent(texture);
+        }
+        return super.getRenderType(renderState, texture);
     }
 
     /** El rey no muestra etiqueta: debajo hay un Mannequin y saldria "Maniqui". */

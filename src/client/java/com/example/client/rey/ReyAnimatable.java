@@ -13,6 +13,8 @@ import software.bernie.geckolib.util.GeckoLibUtil;
 public class ReyAnimatable implements GeoReplacedEntity {
     public static final DataTicket<String> POSE = DataTicket.create("enzoland_rey_pose", String.class);
 
+    public static final DataTicket<Boolean> FADING = DataTicket.create("enzoland_rey_fading", Boolean.class);
+
     private static final RawAnimation STAND = RawAnimation.begin().thenLoop("animation.rey.stand");
     private static final RawAnimation WALK = RawAnimation.begin().thenLoop("animation.rey.walk");
     private static final RawAnimation SIT = RawAnimation.begin().thenLoop("animation.rey.sit");

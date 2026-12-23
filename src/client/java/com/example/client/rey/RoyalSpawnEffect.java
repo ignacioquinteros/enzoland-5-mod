@@ -35,26 +35,26 @@ public final class RoyalSpawnEffect {
         }
         RandomSource random = level.getRandom();
 
-        // 0 a 2.6 s: dos espirales suben junto con el cuerpo
+        // 0 a 2.6 s: las particulas se juntan y llenan todo el cuerpo a la vez
         if (age < 52) {
-            double height = Math.min(4.3, age / 44.0 * 4.3);
-            for (int arm = 0; arm < 2; arm++) {
-                for (int i = 0; i < 3; i++) {
-                    double angle = age * 0.45 + arm * Math.PI + i * 0.15;
-                    double radius = 1.5 - 0.5 * (height / 4.3);
-                    level.addParticle(ParticleTypes.COPPER_FIRE_FLAME,
-                            origin.x + Math.cos(angle) * radius,
-                            origin.y + height + i * 0.08,
-                            origin.z + Math.sin(angle) * radius,
-                            0.0, 0.02, 0.0);
-                }
-            }
-            // relleno dentro de la silueta
+            // nube que converge hacia el rey desde alrededor
             for (int i = 0; i < 8; i++) {
+                double angle = random.nextDouble() * Math.PI * 2;
+                double radius = 1.8 + random.nextDouble() * 1.2;
+                double height = random.nextDouble() * 4.3;
                 level.addParticle(ParticleTypes.COPPER_FIRE_FLAME,
-                        origin.x + (random.nextDouble() - 0.5) * 1.6,
-                        origin.y + random.nextDouble() * height,
-                        origin.z + (random.nextDouble() - 0.5) * 1.0,
+                        origin.x + Math.cos(angle) * radius,
+                        origin.y + height,
+                        origin.z + Math.sin(angle) * radius,
+                        -Math.cos(angle) * radius * 0.07, 0.0, -Math.sin(angle) * radius * 0.07);
+            }
+            // silueta: mas densa en el medio de la aparicion, se apaga al quedar solido
+            int count = (int) (26 * Math.sin(Math.PI * age / 52.0));
+            for (int i = 0; i < count; i++) {
+                level.addParticle(ParticleTypes.COPPER_FIRE_FLAME,
+                        origin.x + (random.nextDouble() - 0.5) * 2.2,
+                        origin.y + random.nextDouble() * 4.2,
+                        origin.z + (random.nextDouble() - 0.5) * 1.2,
                         0.0, 0.01, 0.0);
             }
         }
