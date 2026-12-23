@@ -220,6 +220,8 @@ public class CinematicEditorScreen extends Screen {
                     list.add(new Btn("e_lids", "cambiar", bx, py, 56, 16));
                     py += ROW_H * 2 + 4; // la fila siguiente es solo el estado del atlas
                     list.add(new Btn("e_delkey", "Borrar clave de ojos aqui", ax + 4, py, SIDE_W - 8, 16));
+                    py += 20;
+                    list.add(new Btn("e_pick", "Elegir pixeles de los ojos", ax + 4, py, SIDE_W - 8, 16));
                 }
             }
         } else {
@@ -297,6 +299,11 @@ public class CinematicEditorScreen extends Screen {
             case "e_look" -> CinematicPlayer.cycleEyeLook(selectedActor, t);
             case "e_lids" -> CinematicPlayer.cycleEyeLids(selectedActor, t);
             case "e_delkey" -> CinematicPlayer.deleteEyeKeyNear(selectedActor, t);
+            case "e_pick" -> {
+                CinematicPlayer.FaceData face = CinematicPlayer.loadFace(selectedActor);
+                if (face == null) toast("El actor necesita una skin propia (pestana Actor)");
+                else Minecraft.getInstance().setScreen(new EyePickScreen(this, selectedActor, face));
+            }
             default -> { }
         }
     }
@@ -679,7 +686,7 @@ public class CinematicEditorScreen extends Screen {
         int top = actPropsTop(ids.size());
         int bottom = actorTab == 0
                 ? top + 38 + (player ? 5 : 6) * ROW_H + 4 + 6 * 20
-                : (actorTab == 1 ? top + 38 + 5 * ROW_H + 4 + 2 * 20 + 4 : top + 38 + 5 * ROW_H + 4 + 20 + 4);
+                : (actorTab == 1 ? top + 38 + 5 * ROW_H + 4 + 2 * 20 + 4 : top + 38 + 5 * ROW_H + 4 + 2 * 20 + 4);
         g.fill(ax, top, ax + SIDE_W, bottom, 0xB0000000);
         g.drawString(font, info.id() + (info.keyCount() == 0 ? " (sin posicion)" : ""), ax + 4, top + 4, 0xFF9FE870, true);
 
@@ -690,7 +697,7 @@ public class CinematicEditorScreen extends Screen {
             labels.add("Pestaneo: " + (eyes.blink() ? "si" : "no"));
             labels.add("Mirar: " + lookName(eyes.look()));
             labels.add("Parpados: " + lidsName(eyes.lids()));
-            labels.add(eyes.atlas() ? "Atlas: ok" : "Falta " + shortName(eyes.atlasName(), 15));
+            labels.add(eyes.selection() ? "Pixeles: elegidos" : (eyes.atlas() ? "Atlas: ok" : "Sin pixeles ni atlas"));
         } else if (actorTab == 1) {
             String bone = CinematicPlayer.POSE_BONES[poseBoneIndex];
             float[] v = CinematicPlayer.poseValueAt(info.id(), bone, CinematicPlayer.timeSeconds());

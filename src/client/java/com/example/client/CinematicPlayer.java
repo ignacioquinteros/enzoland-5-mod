@@ -87,6 +87,7 @@ public final class CinematicPlayer {
         final Set<String> eyesOn = new HashSet<>();      // actores con el sistema de ojos activado
         final Set<String> blinkOff = new HashSet<>();    // actores con el pestaneo automatico apagado
         final Map<String, List<EyeKey>> eyeKeys = new LinkedHashMap<>();
+        final Map<String, EyeSetup> eyeSetups = new HashMap<>(); // pixeles de ojo y pupila elegidos por actor
         boolean bars = true;
         String anchorKind = "world";   // "world", "player" u "origin": para volver a guardar con las mismas coordenadas
         Anchor anchor;
@@ -104,6 +105,8 @@ public final class CinematicPlayer {
         int eyeFrame = -1;
         boolean eyesTried;
         long nextBlinkMs, blinkStartMs;
+        int procLid = -1, procQx = 99, procQy = 99; // ultimo estado de ojos aplicado (sistema de pixeles elegidos)
+        float eyeFx, eyeFy;                         // direccion suavizada de la mirada hacia la camara
         final PoseModifier pose = new PoseModifier();
         boolean poseAttached;
 
@@ -240,6 +243,11 @@ public final class CinematicPlayer {
                 if (o.has("scale")) c.scales.put(e.getKey(), o.get("scale").getAsFloat());
                 if (o.has("eyes") && o.get("eyes").getAsBoolean()) c.eyesOn.add(e.getKey());
                 if (o.has("blink") && !o.get("blink").getAsBoolean()) c.blinkOff.add(e.getKey());
+                if (o.has("eye_area")) {
+                    List<int[]> area = readPoints(o.getAsJsonArray("eye_area"));
+                    List<int[]> pupil = o.has("eye_pupil") ? readPoints(o.getAsJsonArray("eye_pupil")) : new ArrayList<>();
+                    c.eyeSetups.put(e.getKey(), new EyeSetup(area, pupil, o.has("eye_lid") ? o.get("eye_lid").getAsInt() : -1));
+                }
             }
         }
 
@@ -455,6 +463,7 @@ public final class CinematicPlayer {
             guiHidden = false;
         }
         stopSounds();
+        releaseEyeTextures();
         current = null;
         subtitleEnd = 0;
         pendingId = null;
@@ -1004,7 +1013,7 @@ public final class CinematicPlayer {
     private static final String[] LIDS = {"open", "half", "closed"};
     private static final Map<String, Identifier[]> EYE_CACHE = new HashMap<>();
 
-    public record EyeInfo(boolean on, boolean blink, boolean atlas, String look, String lids, String atlasName) {}
+    public record EyeInfo(boolean on, boolean blink, boolean atlas, String look, String lids, String atlasName, boolean selection) {}
 
     private static Identifier skinTextureId(ActorDef def) {
         if (def == null || def.skin() == null || "player".equals(def.type())) return null;
@@ -1029,14 +1038,15 @@ public final class CinematicPlayer {
     }
 
     public static EyeInfo eyeInfo(String id, double t) {
-        if (current == null) return new EyeInfo(false, true, false, "front", "open", "");
+        if (current == null) return new EyeInfo(false, true, false, "front", "open", "", false);
         ActorDef def = current.defs.get(id);
         Identifier skin = skinTextureId(def);
         boolean atlas = skin != null
                 && Minecraft.getInstance().getResourceManager().getResource(textureFile(skin, "_eyes")).isPresent();
         String atlasName = skin == null ? "(sin skin propia)" : skin.getPath().replace("npc/", "") + "_eyes.png";
         String[] state = eyeStateAt(id, t);
-        return new EyeInfo(current.eyesOn.contains(id), !current.blinkOff.contains(id), atlas, state[0], state[1], atlasName);
+        return new EyeInfo(current.eyesOn.contains(id), !current.blinkOff.contains(id), atlas, state[0], state[1], atlasName,
+                current.eyeSetups.containsKey(id));
     }
 
     public static void toggleEyes(String id) {
@@ -1177,6 +1187,12 @@ public final class CinematicPlayer {
         PlayerSkin now = cm.getSkin();
         if (now == ClientMannequin.DEFAULT_SKIN) return; // la skin propia todavia se esta resolviendo
 
+        EyeSetup setup = current.eyeSetups.get(a.id);
+        if (setup != null) { // pixeles elegidos en el editor: el pestaneo y la mirada se generan solos
+            updateProceduralEyes(a, t, cm, now, setup);
+            return;
+        }
+
         if (a.eyeFrames == null) {
             if (a.eyesTried) return;
             a.eyesTried = true;
@@ -1206,6 +1222,339 @@ public final class CinematicPlayer {
         ((ClientMannequinAccessor) (Object) cm).invokeSetSkin(
                 new PlayerSkin(new ClientAsset.ResourceTexture(id, id), now.cape(), now.elytra(), now.model(), false));
         a.eyeFrame = frame;
+    }
+
+    // ------------------------------------------------------------ ojos a partir de los pixeles elegidos
+    private static final class EyeSetup {
+        final List<int[]> area;   // pixeles de la cara (de cada ojo) donde pueden verse los parpados y la pupila
+        final List<int[]> pupil;  // pixeles de la pupila (se mueve dentro del area)
+        final int lid;            // color del parpado en RGB (-1 = automatico: el tono de piel)
+        final int sig;
+
+        EyeSetup(List<int[]> area, List<int[]> pupil, int lid) {
+            this.area = area;
+            this.pupil = pupil;
+            this.lid = lid;
+            int h = 17 * lid;
+            for (int[] p : area) h = h * 31 + p[0] * 131 + p[1];
+            for (int[] p : pupil) h = h * 37 + p[0] * 151 + p[1] + 7;
+            this.sig = h;
+        }
+    }
+
+    private record FaceBase(NativeImage image, int tile) {}
+
+    public record FaceData(int size, int[] pixels) {}
+
+    public record EyeSelection(List<int[]> area, List<int[]> pupil, int lid) {}
+
+    private static final Map<String, FaceBase> BASE_CACHE = new HashMap<>();
+    private static final Map<String, Identifier> PROC_CACHE = new HashMap<>();
+    private static int procCounter = 0;
+
+    private static List<int[]> readPoints(JsonArray array) {
+        List<int[]> list = new ArrayList<>();
+        for (JsonElement el : array) {
+            JsonArray pair = el.getAsJsonArray();
+            list.add(new int[]{pair.get(0).getAsInt(), pair.get(1).getAsInt()});
+        }
+        return list;
+    }
+
+    private static JsonArray pointsToJson(List<int[]> points) {
+        JsonArray array = new JsonArray();
+        for (int[] p : points) {
+            JsonArray pair = new JsonArray();
+            pair.add(p[0]);
+            pair.add(p[1]);
+            array.add(pair);
+        }
+        return array;
+    }
+
+    private static FaceBase faceBase(Identifier skin) {
+        String key = skin.toString();
+        FaceBase cached = BASE_CACHE.get(key);
+        if (cached != null) return cached;
+        var resource = Minecraft.getInstance().getResourceManager().getResource(textureFile(skin, ""));
+        if (resource.isEmpty()) return null;
+        try (InputStream in = resource.get().open()) {
+            NativeImage image = NativeImage.read(in);
+            FaceBase base = new FaceBase(image, 8 * Math.max(1, image.getWidth() / 64)); // la cara mide 8x8 (por la escala de la skin)
+            BASE_CACHE.put(key, base);
+            return base;
+        } catch (Exception e) {
+            say("No se pudo leer la skin: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /** La cara de la skin del actor (para elegir los pixeles de los ojos en el editor), o null si no tiene skin propia. */
+    public static FaceData loadFace(String actorId) {
+        if (current == null) return null;
+        Identifier skin = skinTextureId(current.defs.get(actorId));
+        if (skin == null) return null;
+        FaceBase base = faceBase(skin);
+        if (base == null) return null;
+        int tile = base.tile();
+        int[] pixels = new int[tile * tile];
+        for (int y = 0; y < tile; y++) {
+            for (int x = 0; x < tile; x++) pixels[y * tile + x] = base.image().getPixel(tile + x, tile + y);
+        }
+        return new FaceData(tile, pixels);
+    }
+
+    public static EyeSelection eyeSelection(String actorId) {
+        EyeSetup setup = current == null ? null : current.eyeSetups.get(actorId);
+        if (setup == null) return new EyeSelection(new ArrayList<>(), new ArrayList<>(), -1);
+        return new EyeSelection(new ArrayList<>(setup.area), new ArrayList<>(setup.pupil), setup.lid);
+    }
+
+    public static void setEyeSelection(String actorId, List<int[]> area, List<int[]> pupil, int lid) {
+        if (current == null) return;
+        if (area.isEmpty()) current.eyeSetups.remove(actorId);
+        else current.eyeSetups.put(actorId, new EyeSetup(area, pupil, lid));
+        for (Actor a : actors) if (a.id.equals(actorId)) a.procLid = -1; // fuerza a recalcular los ojos
+    }
+
+    private static int argbDistance(int a, int b) {
+        return Math.abs(((a >> 16) & 255) - ((b >> 16) & 255)) + Math.abs(((a >> 8) & 255) - ((b >> 8) & 255)) + Math.abs((a & 255) - (b & 255));
+    }
+
+    private static double luminance(int argb) {
+        return 0.299 * ((argb >> 16) & 255) + 0.587 * ((argb >> 8) & 255) + 0.114 * (argb & 255);
+    }
+
+    private static int darkenArgb(int argb, float f) {
+        int r = (int) (((argb >> 16) & 255) * f), g = (int) (((argb >> 8) & 255) * f), b = (int) ((argb & 255) * f);
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
+    }
+
+    private static int mostCommon(List<Integer> colors, int fallback) {
+        Map<Integer, Integer> counts = new HashMap<>();
+        int best = fallback, bestCount = 0;
+        for (int c : colors) {
+            int n = counts.merge(c, 1, Integer::sum);
+            if (n > bestCount) { bestCount = n; best = c; }
+        }
+        return best;
+    }
+
+    /** Grupos de pixeles conectados (4 vecinos) dentro de una mascara. Devuelve listas de indices y * n + x. */
+    private static List<List<Integer>> clustersOf(boolean[] mask, int n) {
+        List<List<Integer>> result = new ArrayList<>();
+        boolean[] seen = new boolean[n * n];
+        for (int start = 0; start < n * n; start++) {
+            if (!mask[start] || seen[start]) continue;
+            List<Integer> cells = new ArrayList<>();
+            Deque<Integer> stack = new ArrayDeque<>();
+            stack.push(start);
+            seen[start] = true;
+            while (!stack.isEmpty()) {
+                int c = stack.pop();
+                cells.add(c);
+                int x = c % n, y = c / n;
+                int[][] next = {{x + 1, y}, {x - 1, y}, {x, y + 1}, {x, y - 1}};
+                for (int[] q : next) {
+                    if (q[0] < 0 || q[1] < 0 || q[0] >= n || q[1] >= n) continue;
+                    int i = q[1] * n + q[0];
+                    if (mask[i] && !seen[i]) { seen[i] = true; stack.push(i); }
+                }
+            }
+            result.add(cells);
+        }
+        return result;
+    }
+
+    /** Intenta adivinar los ojos de la cara (por color): devuelve [pixeles de ojo, pixeles de pupila]. Es solo un punto de partida. */
+    public static List<List<int[]>> autoDetectEyes(int[] face, int n) {
+        int s = Math.max(1, n / 8);
+        List<Integer> lower = new ArrayList<>();
+        for (int y = 4 * s; y < n; y++) for (int x = 0; x < n; x++) lower.add(face[y * n + x]);
+        int skin = mostCommon(lower, face[n * n - 1]);
+
+        boolean[] eye = new boolean[n * n];
+        for (int y = 3 * s; y < 6 * s; y++) {
+            for (int x = 0; x < n; x++) {
+                int c = face[y * n + x];
+                if (((c >>> 24) & 255) > 0 && argbDistance(c, skin) > 90) eye[y * n + x] = true;
+            }
+        }
+        List<int[]> area = new ArrayList<>(), pupil = new ArrayList<>();
+        for (List<Integer> cluster : clustersOf(eye, n)) {
+            double min = 1e9, max = -1e9;
+            for (int c : cluster) { double l = luminance(face[c]); min = Math.min(min, l); max = Math.max(max, l); }
+            for (int c : cluster) {
+                area.add(new int[]{c % n, c / n});
+                if (max - min >= 40 && luminance(face[c]) <= (max + min) / 2) pupil.add(new int[]{c % n, c / n});
+            }
+        }
+        return List.of(area, pupil);
+    }
+
+    private static boolean pupilFits(List<Integer> pupilCells, int sx, int sy, boolean[] inArea, int n) {
+        for (int c : pupilCells) {
+            int x = c % n + sx, y = c / n + sy;
+            if (x < 0 || y < 0 || x >= n || y >= n || !inArea[y * n + x]) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Compone la cara con los ojos en un estado: lidLevel de 0 (abiertos) a 4 (cerrados), qx de -2 a 2 y qy de -1 a 1
+     * (hacia donde mira la pupila, en pixeles de la imagen). Cada ojo (grupo de pixeles conectados) se resuelve solo.
+     */
+    private static int[] composeFace(int[] face, int n, List<int[]> areaPts, List<int[]> pupilPts, int lidRgb, int lidLevel, int qx, int qy) {
+        int[] out = face.clone();
+        boolean[] inArea = new boolean[n * n];
+        boolean[] isPupil = new boolean[n * n];
+        for (int[] p : areaPts) if (p[0] >= 0 && p[1] >= 0 && p[0] < n && p[1] < n) inArea[p[1] * n + p[0]] = true;
+        for (int[] p : pupilPts) {
+            if (p[0] < 0 || p[1] < 0 || p[0] >= n || p[1] >= n) continue;
+            isPupil[p[1] * n + p[0]] = true;
+            inArea[p[1] * n + p[0]] = true;
+        }
+
+        List<Integer> outside = new ArrayList<>();
+        for (int i = 0; i < n * n; i++) if (!inArea[i] && ((face[i] >>> 24) & 255) > 0) outside.add(face[i]);
+        int lidColor = lidRgb >= 0 ? (0xFF000000 | lidRgb) : mostCommon(outside, 0xFFD2A57F);
+        int lash = darkenArgb(lidColor, 0.65f);
+
+        for (List<Integer> cluster : clustersOf(inArea, n)) {
+            int minX = n, maxX = -1, minY = n, maxY = -1;
+            List<Integer> pupilCells = new ArrayList<>(), others = new ArrayList<>();
+            for (int c : cluster) {
+                int x = c % n, y = c / n;
+                minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+                minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+                if (isPupil[c]) pupilCells.add(c); else others.add(face[c]);
+            }
+
+            if (!pupilCells.isEmpty() && (qx != 0 || qy != 0)) {
+                int pMinX = n, pMaxX = -1, pMinY = n, pMaxY = -1;
+                for (int c : pupilCells) {
+                    int x = c % n, y = c / n;
+                    pMinX = Math.min(pMinX, x); pMaxX = Math.max(pMaxX, x);
+                    pMinY = Math.min(pMinY, y); pMaxY = Math.max(pMaxY, y);
+                }
+                int roomLeft = pMinX - minX, roomRight = maxX - pMaxX, roomUp = pMinY - minY, roomDown = maxY - pMaxY;
+                int sx = qx < 0 ? -(int) Math.round(-qx / 2.0 * roomLeft) : (int) Math.round(qx / 2.0 * roomRight);
+                int sy = qy < 0 ? -roomUp : (qy > 0 ? roomDown : 0);
+                while ((sx != 0 || sy != 0) && !pupilFits(pupilCells, sx, sy, inArea, n)) {
+                    if (Math.abs(sx) >= Math.abs(sy)) sx -= Integer.signum(sx);
+                    else sy -= Integer.signum(sy);
+                }
+                int sclera = mostCommon(others, lidColor);
+                for (int c : pupilCells) out[c] = sclera;
+                for (int c : pupilCells) out[(c / n + sy) * n + (c % n + sx)] = face[c];
+            }
+
+            int cover = (int) Math.round(lidLevel / 4.0 * (maxY - minY + 1));
+            if (cover > 0) {
+                for (int c : cluster) if (c / n < minY + cover) out[c] = lidColor;
+                for (int c : cluster) if (c / n == minY + cover - 1) out[c] = lash;
+            }
+        }
+        return out;
+    }
+
+    /** Vista previa para el editor de pixeles. */
+    public static int[] previewEyes(int[] face, int n, List<int[]> area, List<int[]> pupil, int lid, int lidLevel, int qx, int qy) {
+        return composeFace(face, n, area, pupil, lid, lidLevel, qx, qy);
+    }
+
+    private static Identifier procFrame(Identifier skin, FaceBase base, EyeSetup setup, int lidLevel, int qx, int qy) {
+        String key = skin + "|" + setup.sig + "|" + lidLevel + "|" + qx + "|" + qy;
+        Identifier cached = PROC_CACHE.get(key);
+        if (cached != null) return cached;
+
+        NativeImage src = base.image();
+        int tile = base.tile();
+        int[] face = new int[tile * tile];
+        for (int y = 0; y < tile; y++) for (int x = 0; x < tile; x++) face[y * tile + x] = src.getPixel(tile + x, tile + y);
+        int[] composedFace = composeFace(face, tile, setup.area, setup.pupil, setup.lid, lidLevel, qx, qy);
+
+        NativeImage composed = new NativeImage(src.getWidth(), src.getHeight(), false);
+        for (int y = 0; y < src.getHeight(); y++) for (int x = 0; x < src.getWidth(); x++) composed.setPixel(x, y, src.getPixel(x, y));
+        for (int y = 0; y < tile; y++) for (int x = 0; x < tile; x++) composed.setPixel(tile + x, tile + y, composedFace[y * tile + x]);
+
+        Identifier id = Identifier.fromNamespaceAndPath("enzoland5-dynamic", "eyeproc/" + (procCounter++));
+        Minecraft.getInstance().getTextureManager().register(id, new DynamicTexture(() -> id.toString(), composed));
+        PROC_CACHE.put(key, id);
+        return id;
+    }
+
+    private static void releaseEyeTextures() {
+        Minecraft mc = Minecraft.getInstance();
+        for (Identifier id : PROC_CACHE.values()) {
+            try { mc.getTextureManager().release(id); } catch (Exception ignored) {}
+        }
+        PROC_CACHE.clear();
+        for (Identifier[] frames : EYE_CACHE.values()) {
+            for (Identifier id : frames) {
+                if (id == null) continue;
+                try { mc.getTextureManager().release(id); } catch (Exception ignored) {}
+            }
+        }
+        EYE_CACHE.clear();
+        for (FaceBase base : BASE_CACHE.values()) {
+            try { base.image().close(); } catch (Exception ignored) {}
+        }
+        BASE_CACHE.clear();
+    }
+
+    private static void updateProceduralEyes(Actor a, double t, ClientMannequin cm, PlayerSkin now, EyeSetup setup) {
+        Identifier skin = skinTextureId(current.defs.get(a.id));
+        if (skin == null) return;
+        FaceBase base = faceBase(skin);
+        if (base == null) return;
+
+        String[] state = eyeStateAt(a.id, t);
+        long nowMs = System.currentTimeMillis();
+        if (a.nextBlinkMs == 0) a.nextBlinkMs = nowMs + 2500 + (long) (Math.random() * 3500);
+        if (!current.blinkOff.contains(a.id) && state[1].equals("open") && nowMs >= a.nextBlinkMs) {
+            a.blinkStartMs = nowMs;
+            a.nextBlinkMs = nowMs + 2500 + (long) (Math.random() * 3500);
+        }
+        long blinkElapsed = nowMs - a.blinkStartMs;
+        boolean blinking = a.blinkStartMs != 0 && blinkElapsed < 160;
+
+        int lidLevel;
+        if (state[1].equals("closed")) lidLevel = 4;
+        else if (state[1].equals("half")) lidLevel = 2;
+        else if (blinking) lidLevel = blinkElapsed < 40 ? 2 : (blinkElapsed < 120 ? 4 : 2);
+        else lidLevel = 0;
+
+        int qx = 0, qy = 0;
+        switch (state[0]) {
+            case "left" -> qx = -2;
+            case "right" -> qx = 2;
+            case "up" -> qy = -1;
+            case "down" -> qy = 1;
+            case "camera" -> {
+                Vec3 head = a.entity.position().add(0, 1.62 * current.scales.getOrDefault(a.id, 1.0f), 0);
+                Vec3 cam = cameraPosition();
+                double dx = cam.x - head.x, dy = cam.y - head.y, dz = cam.z - head.z;
+                double relative = angleDiff(Math.toDegrees(Math.atan2(-dx, dz)), a.yaw); // + = la camara esta a la derecha del actor
+                double pitch = Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
+                float fx = (float) (-relative / 15.0); // la derecha del actor es la izquierda de la imagen
+                float fy = (float) (-pitch / 12.0);
+                if (Math.abs(fx - a.eyeFx) > 0.6f) a.eyeFx = fx; // con histeresis: no tiembla en los limites
+                if (Math.abs(fy - a.eyeFy) > 0.6f) a.eyeFy = fy;
+                qx = Math.max(-2, Math.min(2, Math.round(a.eyeFx)));
+                qy = Math.max(-1, Math.min(1, Math.round(a.eyeFy)));
+            }
+            default -> { }
+        }
+
+        if (lidLevel == a.procLid && qx == a.procQx && qy == a.procQy) return;
+        Identifier id = procFrame(skin, base, setup, lidLevel, qx, qy);
+        if (id == null) return;
+        ((ClientMannequinAccessor) (Object) cm).invokeSetSkin(
+                new PlayerSkin(new ClientAsset.ResourceTexture(id, id), now.cape(), now.elytra(), now.model(), false));
+        a.procLid = lidLevel;
+        a.procQx = qx;
+        a.procQy = qy;
     }
 
     // ------------------------------------------------------------ poses de huesos
@@ -1550,6 +1899,7 @@ public final class CinematicPlayer {
         current.eyesOn.remove(id);
         current.blinkOff.remove(id);
         current.eyeKeys.remove(id);
+        current.eyeSetups.remove(id);
     }
 
     /** Marca la posicion del actor en el instante t (si ya habia una clave ahi, la mueve). */
@@ -1810,6 +2160,12 @@ public final class CinematicPlayer {
             if (c.scales.containsKey(e.getKey())) o.addProperty("scale", c.scales.get(e.getKey()));
             if (c.eyesOn.contains(e.getKey())) o.addProperty("eyes", true);
             if (c.blinkOff.contains(e.getKey())) o.addProperty("blink", false);
+            EyeSetup eyeSetup = c.eyeSetups.get(e.getKey());
+            if (eyeSetup != null) {
+                o.add("eye_area", pointsToJson(eyeSetup.area));
+                o.add("eye_pupil", pointsToJson(eyeSetup.pupil));
+                if (eyeSetup.lid >= 0) o.addProperty("eye_lid", eyeSetup.lid);
+            }
             actorsObj.add(e.getKey(), o);
         }
         Set<String> extras = new HashSet<>(c.idleOff);

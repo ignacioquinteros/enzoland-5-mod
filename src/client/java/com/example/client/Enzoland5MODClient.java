@@ -9,8 +9,6 @@ import com.zigythebird.playeranim.animation.PlayerRawAnimationBuilder;
 import com.zigythebird.playeranim.api.PlayerAnimationFactory;
 import com.zigythebird.playeranimcore.animation.*;
 import com.zigythebird.playeranimcore.animation.layered.modifier.AbstractFadeModifier;
-import com.zigythebird.playeranimcore.animation.layered.modifier.MirrorModifier;
-import com.zigythebird.playeranimcore.animation.layered.modifier.SpeedModifier;
 import com.zigythebird.playeranimcore.easing.EasingType;
 import com.zigythebird.playeranimcore.enums.FadeType;
 import com.zigythebird.playeranimcore.enums.PlayState;
@@ -42,8 +40,6 @@ import net.minecraft.client.CameraType;
 import net.minecraft.network.chat.Component;
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.MutableComponent;
-import com.example.network.PlayerImpactFeedbackPayload;
-import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
@@ -99,9 +95,6 @@ public class Enzoland5MODClient implements ClientModInitializer {
     // Velocidad de giro del cuerpo hacia la camara al moverse (grados por tick)
     private static final float BODY_ROTATION_SPEED_DEGREES_PER_TICK = 9f;
 
-    // Rango del raycast propio de ataque (pendiente: calibrar segun el alcance real de las animaciones)
-    private static final double ATTACK_RANGE = 4.0;
-
     private static final Map<String, Double> WALK_DIRECTION_ANGLES = new LinkedHashMap<>();
     static {
         WALK_DIRECTION_ANGLES.put("walk", 0.0);
@@ -129,11 +122,6 @@ public class Enzoland5MODClient implements ClientModInitializer {
         SHIFT_WALK_DIRECTION_ANGLES.put("shift_walk_left", -90.0);
     }
 
-    // --- Velocidades del combo de ataque por arma y paso ---
-    private static final Map<String, Float> SWORD_SPEED = Map.of("1", 2.0f, "2", 2.0f, "3", 1.4f);
-    private static final Map<String, Float> AXE_SPEED = Map.of("1", 1.4f, "2", 1.4f, "3", 1.0f);
-    private static final float DEFAULT_ACTION_SPEED = 1.6f; // dash/parry
-
     private static final Map<String, RawAnimation> animationCache = new LinkedHashMap<>();
 
     private static RawAnimation getAnimation(String name) {
@@ -142,18 +130,6 @@ public class Enzoland5MODClient implements ClientModInitializer {
                         .then(Identifier.fromNamespaceAndPath("enzoland-5-mod", n), Animation.LoopType.LOOP)
                         .build()
         );
-    }
-
-    private static RawAnimation buildActionAnimation(String name) {
-        return PlayerRawAnimationBuilder.begin()
-                .then(Identifier.fromNamespaceAndPath("enzoland-5-mod", name), Animation.LoopType.PLAY_ONCE)
-                .build();
-    }
-
-    private static RawAnimation buildLoopActionAnimation(String name) {
-        return PlayerRawAnimationBuilder.begin()
-                .then(Identifier.fromNamespaceAndPath("enzoland-5-mod", name), Animation.LoopType.LOOP)
-                .build();
     }
 
     private static double angleDifference(double a, double b) {
@@ -196,45 +172,13 @@ public class Enzoland5MODClient implements ClientModInitializer {
         return Math.toDegrees(Math.atan2(localRight, localForward));
     }
 
-    private static class ActionState {
-        AnimationController controller;
-        MirrorModifier mirrorModifier;
-        SpeedModifier speedModifier;
-    }
-
     private static final java.util.Set<UUID> bookOpenPlayers = new java.util.HashSet<>();
 
     public static boolean isBookOpen(UUID id) {
         return bookOpenPlayers.contains(id);
     }
 
-    private static final Map<UUID, ActionState> actionStates = new LinkedHashMap<>();
-
     private static final Map<UUID, AnimationController> movementControllers = new LinkedHashMap<>();
-
-    private static final long DOUBLE_TAP_WINDOW_MS = 300;
-    private static long lastLeftPressTime = 0;
-    private static boolean wasLeftDownLastTick = false;
-
-    private static long lastRightPressTime = 0;
-    private static boolean wasRightDownLastTick = false;
-
-    private static final long DASH_COOLDOWN_MS = 1500;
-    private static long lastDashTriggerTime = 0;
-
-    private static final KeyMapping PARRY_KEY = new KeyMapping(
-            "key.enzoland5.parry",
-            InputConstants.Type.KEYSYM,
-            InputConstants.KEY_R,
-            KeyMapping.Category.GAMEPLAY
-    );
-
-    private static final KeyMapping LOCK_ON_KEY = new KeyMapping(
-            "key.enzoland5.lockon",
-            InputConstants.Type.MOUSE,
-            2, // boton del medio (rueda) del mouse
-            KeyMapping.Category.GAMEPLAY
-    );
 
     private static final KeyMapping BESTIARY_KEY = new KeyMapping(
             "key.enzoland5.bestiary",
@@ -291,25 +235,8 @@ public class Enzoland5MODClient implements ClientModInitializer {
     private static boolean readySignalSent = false;
     private static int readyWaitTicks = 0;
 
-    private static final long PARRY_COOLDOWN_MS = 800;
-    private static long lastParryTriggerTime = 0;
-
-    // --- Estado del combo de ataque ---
-    private static int comboStep = 1;
-    private static int lastWeaponSlot = -1;
-    private static boolean attackAnimationRunning = false;
-    private static long attackAnimationEndTime = 0;
-    private static boolean wasAttackDownLastTick = false;
     private static float lockedBodyYaw = 0f;
     private static boolean lockedBodyYawInitialized = false;
-
-    private static String weaponNameForSlot(int slot) {
-        return switch (slot) {
-            case 0 -> "sword";
-            case 1 -> "axe";
-            default -> null; // slot 2 (arco) no tiene combo por ahora
-        };
-    }
 
     private static String resolveZoneName(String zoneId) {
         return CodexData.entries(CodexCategory.ZONAS).stream()
@@ -319,24 +246,9 @@ public class Enzoland5MODClient implements ClientModInitializer {
                 .orElse(zoneId);
     }
 
-    private static float speedForAction(String action) {
-        if (action.startsWith("npc_")) {
-            return 1.0f; // gestos de NPCs: a velocidad normal
-        }
-        if (action.startsWith("attack_sword_")) {
-            return SWORD_SPEED.get(action.substring("attack_sword_".length()));
-        }
-        if (action.startsWith("attack_axe_")) {
-            return AXE_SPEED.get(action.substring("attack_axe_".length()));
-        }
-        return DEFAULT_ACTION_SPEED; // dash_left, dash_right, parry
-    }
-
-
     @Override
     public void onInitializeClient() {
-        KeyBindingHelper.registerKeyBinding(PARRY_KEY);
-        KeyBindingHelper.registerKeyBinding(LOCK_ON_KEY);
+        CombatClient.register();
         KeyBindingHelper.registerKeyBinding(BESTIARY_KEY);
         KeyBindingHelper.registerKeyBinding(CODEX_KEY);
         KeyBindingHelper.registerKeyBinding(PICKUP_KEY);
@@ -423,18 +335,10 @@ public class Enzoland5MODClient implements ClientModInitializer {
                     }
                     boolean mirrored = action.equals("dash_right");
                     String animationToPlay = ("dash_left".equals(action) || mirrored) ? "dash_left" : action;
-                    float speed = speedForAction(action);
+                    float speed = ActionAnimations.speedForAction(action);
                     triggerActionAnimation(targetUuid, animationToPlay, mirrored, speed);
                 } catch (IllegalArgumentException e) {
                     System.out.println("[DEBUG] UUID invalido en el broadcast: " + payload.playerUuid());
-                }
-            });
-        });
-
-        ClientPlayNetworking.registerGlobalReceiver(PlayerImpactFeedbackPayload.TYPE, (payload, context) -> {
-            context.client().execute(() -> {
-                if (payload.impactType().equals("parry")) {
-                    Enzoland5CameraState.triggerImpactFreeze(150);
                 }
             });
         });
@@ -565,49 +469,6 @@ public class Enzoland5MODClient implements ClientModInitializer {
                 Minecraft.getInstance().player.setXRot((float) Enzoland5CameraState.getCameraPitch());
             }
 
-            if (!Enzoland5CameraState.isLockedOn()) {
-                Enzoland5CameraState.setLockOnMarkerScreenPosition(0, 0, false);
-                return;
-            }
-
-            LivingEntity target = Enzoland5CameraState.getLockedTarget();
-            Vec3 targetPos = target.position().add(0, target.getBbHeight() * 0.5, 0);
-            Vec3 camPos = context.worldState().cameraRenderState.pos;
-
-            Vector4f clip = new Vector4f(
-                    (float) (targetPos.x - camPos.x),
-                    (float) (targetPos.y - camPos.y),
-                    (float) (targetPos.z - camPos.z),
-                    1.0f
-            );
-
-            int screenWidth = Minecraft.getInstance().getWindow().getGuiScaledWidth();
-            int screenHeight = Minecraft.getInstance().getWindow().getGuiScaledHeight();
-            float aspectRatio = (float) screenWidth / (float) screenHeight;
-            float fovDegrees = Minecraft.getInstance().options.fov().get();
-
-            Matrix4f projectionMatrix = new Matrix4f().perspective(
-                    (float) Math.toRadians(fovDegrees),
-                    aspectRatio,
-                    0.05f,
-                    1000f
-            );
-
-            Matrix4f combined = new Matrix4f(projectionMatrix).mul(RenderSystem.getModelViewMatrix());
-            clip.mul(combined);
-
-            if (clip.w() <= 0.0f) {
-                Enzoland5CameraState.setLockOnMarkerScreenPosition(0, 0, false);
-                return;
-            }
-
-            float ndcX = clip.x() / clip.w();
-            float ndcY = clip.y() / clip.w();
-
-            double screenX = (ndcX * 0.5 + 0.5) * screenWidth;
-            double screenY = (1.0 - (ndcY * 0.5 + 0.5)) * screenHeight;
-
-            Enzoland5CameraState.setLockOnMarkerScreenPosition(screenX, screenY, true);
         });
 
         WorldRenderEvents.END_MAIN.register(context -> {
@@ -693,17 +554,6 @@ public class Enzoland5MODClient implements ClientModInitializer {
             }
         });
 
-        // --- Registrado UNA SOLA VEZ (antes estaba adentro del tick por error) ---
-        HudRenderCallback.EVENT.register((drawContext, deltaTracker) -> {
-            if (!Enzoland5CameraState.isLockOnMarkerVisible()) {
-                return;
-            }
-            int x = (int) Enzoland5CameraState.getLockOnMarkerScreenX();
-            int y = (int) Enzoland5CameraState.getLockOnMarkerScreenY();
-            int size = 1;
-            drawContext.fill(x - size, y - size, x + size, y + size, 0xFFFFFFFF);
-        });
-
         HudRenderCallback.EVENT.register((drawContext, deltaTracker) -> {
             renderPickupPrompt(drawContext);
         });
@@ -742,57 +592,13 @@ public class Enzoland5MODClient implements ClientModInitializer {
             boolean isLeftDownNow = Minecraft.getInstance().options.keyLeft.isDown();
             boolean isRightDownNow = Minecraft.getInstance().options.keyRight.isDown();
 
-            boolean isOnGround = Minecraft.getInstance().player.onGround();
-            boolean isCrouching = Minecraft.getInstance().player.isCrouching();
             boolean inDialogue = DialogueHud.isActive(); // durante un dialogo no hay dash, parry, ataques ni F
 
             boolean isMovingNow = Minecraft.getInstance().player.walkAnimation.speed() > MOVEMENT_THRESHOLD;
             Enzoland5CameraState.updateMovementZoom(isMovingNow);
 
-            // --- Doble-A: dash izquierda (se permite agachado) ---
-            if (isLeftDownNow && !wasLeftDownLastTick) {
-                long now = System.currentTimeMillis();
-                if (now - lastLeftPressTime <= DOUBLE_TAP_WINDOW_MS && isOnGround && !inDialogue) {
-                    if (tryStartDashCooldown(now)) {
-                        triggerActionAnimation(localUuid, "dash_left", false, DEFAULT_ACTION_SPEED);
-                        ClientPlayNetworking.send(new PlayerActionPayload("dash_left", ""));
-                    }
-                }
-                lastLeftPressTime = now;
-            }
-            wasLeftDownLastTick = isLeftDownNow;
-
-            // --- Doble-D: dash derecha (reutiliza dash_left espejada; se permite agachado) ---
-            if (isRightDownNow && !wasRightDownLastTick) {
-                long now = System.currentTimeMillis();
-                if (now - lastRightPressTime <= DOUBLE_TAP_WINDOW_MS && isOnGround && !inDialogue) {
-                    if (tryStartDashCooldown(now)) {
-                        triggerActionAnimation(localUuid, "dash_left", true, DEFAULT_ACTION_SPEED);
-                        ClientPlayNetworking.send(new PlayerActionPayload("dash_right", ""));
-                    }
-                }
-                lastRightPressTime = now;
-            }
-            wasRightDownLastTick = isRightDownNow;
-
-            // --- Parry: tecla R (no se puede agachado) ---
-            while (PARRY_KEY.consumeClick()) {
-                if (!isOnGround || isCrouching || inDialogue) {
-                    System.out.println("[DEBUG] Parry ignorado: en el aire o agachado");
-                    continue;
-                }
-
-                long now = System.currentTimeMillis();
-                long timeSinceLastParry = now - lastParryTriggerTime;
-
-                if (timeSinceLastParry < PARRY_COOLDOWN_MS) {
-                    System.out.println("[DEBUG] Parry en cooldown, ignorado");
-                } else {
-                    lastParryTriggerTime = now;
-                    triggerActionAnimation(localUuid, "parry", false, DEFAULT_ACTION_SPEED);
-                    ClientPlayNetworking.send(new PlayerActionPayload("parry", ""));
-                }
-            }
+            // --- Dash, parry, combo y lock-on ---
+            CombatClient.tick(localUuid, inDialogue);
 
             // --- Bestiario: tecla B, togglea el menu ---
             while (BESTIARY_KEY.consumeClick()) {
@@ -824,41 +630,6 @@ public class Enzoland5MODClient implements ClientModInitializer {
                 }
             }
 
-            // --- Combo de ataque (click izquierdo, no se puede agachado) ---
-            int currentSlot = Minecraft.getInstance().player.getInventory().getSelectedSlot();
-            if (currentSlot != lastWeaponSlot) {
-                comboStep = 1;
-                attackAnimationRunning = false;
-                lastWeaponSlot = currentSlot;
-            }
-
-            if (attackAnimationRunning && System.currentTimeMillis() >= attackAnimationEndTime) {
-                attackAnimationRunning = false;
-                comboStep = comboStep >= 3 ? 1 : comboStep + 1;
-            }
-
-            boolean isAttackDownNow = Minecraft.getInstance().options.keyAttack.isDown();
-            if (isAttackDownNow && !wasAttackDownLastTick) {
-                String weapon = weaponNameForSlot(currentSlot);
-                if (weapon != null && !attackAnimationRunning && isOnGround && !isCrouching && !inDialogue) {
-                    Map<String, Float> speedMap = weapon.equals("sword") ? SWORD_SPEED : AXE_SPEED;
-                    float speed = speedMap.get(String.valueOf(comboStep));
-                    String animationName = "attack_" + weapon + "_" + comboStep;
-
-                    attackAnimationRunning = true;
-                    attackAnimationEndTime = System.currentTimeMillis() + (long) (1000 / speed);
-
-                    List<LivingEntity> hitTargets = findAttackTargets(ATTACK_RANGE);
-                    String hitTargetUuids = hitTargets.isEmpty()
-                            ? ""
-                            : hitTargets.stream().map(entity -> entity.getUUID().toString()).collect(Collectors.joining(","));
-
-                    triggerActionAnimation(localUuid, animationName, false, speed);
-                    ClientPlayNetworking.send(new PlayerActionPayload(animationName, hitTargetUuids));
-                }
-            }
-            wasAttackDownLastTick = isAttackDownNow;
-
             // --- Rotacion visual del cuerpo (yBodyRot), solo si hay input de movimiento ---
             if (!Enzoland5CameraState.isBuildMode()) {
                 if (!lockedBodyYawInitialized) {
@@ -876,19 +647,6 @@ public class Enzoland5MODClient implements ClientModInitializer {
                 }
 
                 Minecraft.getInstance().player.yBodyRot = lockedBodyYaw;
-            }
-
-            // --- Lock-on: toggle y limpieza de objetivo invalido ---
-            while (LOCK_ON_KEY.consumeClick()) {
-                toggleLockOn();
-            }
-
-            LivingEntity currentTarget = Enzoland5CameraState.getLockedTarget();
-            if (currentTarget != null) {
-                double distanceSq = Minecraft.getInstance().player.distanceToSqr(currentTarget);
-                if (!currentTarget.isAlive() || distanceSq > LOCK_ON_RANGE * LOCK_ON_RANGE) {
-                    Enzoland5CameraState.clearLockedTarget();
-                }
             }
 
             // --- F: portal (un toque) -> NPC interactuable (un toque) -> pickup (mantener). Durante un dialogo no hace nada ---
@@ -931,33 +689,7 @@ public class Enzoland5MODClient implements ClientModInitializer {
             }
         });
 
-        PlayerAnimationFactory.ANIMATION_DATA_FACTORY.registerFactory(
-                ACTION_LAYER_ID,
-                10,
-                player -> {
-                    ActionState actionState = new ActionState();
-
-                    PlayerAnimationController controller = new PlayerAnimationController(player,
-                            (ctrl, state, animSetter) -> {
-                                actionStates.put(player.getUUID(), actionState);
-                                return PlayState.STOP;
-                            }
-                    );
-
-                    actionState.controller = controller;
-
-                    return controller;
-                }
-        );
-    }
-
-    private static boolean tryStartDashCooldown(long now) {
-        if (now - lastDashTriggerTime < DASH_COOLDOWN_MS) {
-            System.out.println("[DEBUG] Dash en cooldown, ignorado");
-            return false;
-        }
-        lastDashTriggerTime = now;
-        return true;
+        ActionAnimations.register();
     }
 
     private static List<String> splitIds(String csv) {
@@ -967,45 +699,18 @@ public class Enzoland5MODClient implements ClientModInitializer {
                 .collect(Collectors.toList());
     }
 
+    /** Lo usa CinematicPlayer. La logica vive en ActionAnimations. */
     public static void triggerActionAnimation(UUID targetUuid, String animationName, boolean mirrored, float speed) {
-        triggerActionAnimation(targetUuid, animationName, mirrored, speed, false);
-    }
-
-    private static void triggerActionAnimation(UUID targetUuid, String animationName, boolean mirrored, float speed, boolean loop) {
-        ActionState actionState = actionStates.get(targetUuid);
-        if (actionState == null) {
-            System.out.println("[DEBUG] No hay ActionState todavia para " + targetUuid);
-            return;
-        }
-
-        if (actionState.speedModifier != null) {
-            actionState.controller.removeModifier(0);
-        }
-        actionState.speedModifier = new SpeedModifier(speed);
-        actionState.controller.addModifier(actionState.speedModifier, 0);
-
-        if (mirrored && actionState.mirrorModifier == null) {
-            actionState.mirrorModifier = new MirrorModifier();
-            actionState.controller.addModifier(actionState.mirrorModifier, 1);
-        } else if (!mirrored && actionState.mirrorModifier != null) {
-            actionState.controller.removeModifier(1);
-            actionState.mirrorModifier = null;
-        }
-
-        actionState.controller.triggerAnimation(
-                loop ? buildLoopActionAnimation(animationName) : buildActionAnimation(animationName));
+        ActionAnimations.play(targetUuid, animationName, mirrored, speed, false);
     }
 
     private static void setBookStand(UUID uuid, boolean open) {
         if (open) {
             bookOpenPlayers.add(uuid);
-            triggerActionAnimation(uuid, "book_stand", false, 1.0f, true);
+            ActionAnimations.play(uuid, "book_stand", false, 1.0f, true);
         } else {
             bookOpenPlayers.remove(uuid);
-            ActionState actionState = actionStates.get(uuid);
-            if (actionState != null) {
-                actionState.controller.stop();
-            }
+            ActionAnimations.stop(uuid);
         }
     }
 
@@ -1021,111 +726,6 @@ public class Enzoland5MODClient implements ClientModInitializer {
         }
         setBookStand(id, open);
         ClientPlayNetworking.send(new PlayerActionPayload(open ? "book_open" : "book_close", ""));
-    }
-
-    private static final double LOCK_ON_RANGE = 15.0;
-    private static final double LOCK_ON_MAX_ANGLE_DEGREES = 60.0;
-
-    private static void toggleLockOn() {
-        if (Enzoland5CameraState.isLockedOn()) {
-            Enzoland5CameraState.clearLockedTarget();
-            return;
-        }
-        LivingEntity target = findLockOnTarget();
-        if (target != null) {
-            Enzoland5CameraState.setLockedTarget(target);
-        }
-    }
-
-    private static LivingEntity findLockOnTarget() {
-        if (Minecraft.getInstance().player == null || Minecraft.getInstance().level == null) {
-            return null;
-        }
-
-        double cameraYawRad = Math.toRadians(Enzoland5CameraState.getCameraYaw());
-        double forwardX = -Math.sin(cameraYawRad);
-        double forwardZ = Math.cos(cameraYawRad);
-
-        double playerX = Minecraft.getInstance().player.getX();
-        double playerZ = Minecraft.getInstance().player.getZ();
-
-        List<LivingEntity> candidates = Minecraft.getInstance().level.getEntitiesOfClass(
-                LivingEntity.class,
-                Minecraft.getInstance().player.getBoundingBox().inflate(LOCK_ON_RANGE)
-        );
-
-        LivingEntity best = null;
-        double bestAngle = LOCK_ON_MAX_ANGLE_DEGREES;
-
-        for (LivingEntity candidate : candidates) {
-            if (!(candidate instanceof Enemy) || !candidate.isAlive()) {
-                continue;
-            }
-
-            double dx = candidate.getX() - playerX;
-            double dz = candidate.getZ() - playerZ;
-            double distance = Math.sqrt(dx * dx + dz * dz);
-            if (distance < 0.001) {
-                continue;
-            }
-
-            double dirX = dx / distance;
-            double dirZ = dz / distance;
-            double dot = forwardX * dirX + forwardZ * dirZ;
-            double angle = Math.toDegrees(Math.acos(Math.max(-1.0, Math.min(1.0, dot))));
-
-            if (angle < bestAngle) {
-                bestAngle = angle;
-                best = candidate;
-            }
-        }
-
-        return best;
-    }
-
-    private static final double ATTACK_MAX_ANGLE_DEGREES = 50.0;
-
-    private static List<LivingEntity> findAttackTargets(double range) {
-        List<LivingEntity> hits = new ArrayList<>();
-        if (Minecraft.getInstance().player == null || Minecraft.getInstance().level == null) {
-            return hits;
-        }
-
-        double cameraYawRad = Math.toRadians(Enzoland5CameraState.getCameraYaw());
-        double forwardX = -Math.sin(cameraYawRad);
-        double forwardZ = Math.cos(cameraYawRad);
-
-        double playerX = Minecraft.getInstance().player.getX();
-        double playerZ = Minecraft.getInstance().player.getZ();
-
-        List<LivingEntity> candidates = Minecraft.getInstance().level.getEntitiesOfClass(
-                LivingEntity.class,
-                Minecraft.getInstance().player.getBoundingBox().inflate(range)
-        );
-
-        for (LivingEntity candidate : candidates) {
-            if (candidate == Minecraft.getInstance().player || !candidate.isAlive()) {
-                continue;
-            }
-
-            double dx = candidate.getX() - playerX;
-            double dz = candidate.getZ() - playerZ;
-            double distance = Math.sqrt(dx * dx + dz * dz);
-            if (distance < 0.001 || distance > range) {
-                continue;
-            }
-
-            double dirX = dx / distance;
-            double dirZ = dz / distance;
-            double dot = forwardX * dirX + forwardZ * dirZ;
-            double angle = Math.toDegrees(Math.acos(Math.max(-1.0, Math.min(1.0, dot))));
-
-            if (angle < ATTACK_MAX_ANGLE_DEGREES) {
-                hits.add(candidate);
-            }
-        }
-
-        return hits;
     }
 
     private static PickupClientState.Instance findNearestPickup() {
