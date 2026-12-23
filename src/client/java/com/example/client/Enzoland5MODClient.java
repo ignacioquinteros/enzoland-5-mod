@@ -407,11 +407,16 @@ public class Enzoland5MODClient implements ClientModInitializer {
             DialogueHud.reset();
         });
 
+        com.example.client.rey.ReyClient.register();
         ClientPlayNetworking.registerGlobalReceiver(PlayerActionBroadcastPayload.TYPE, (payload, context) -> {
             context.client().execute(() -> {
                 try {
                     UUID targetUuid = UUID.fromString(payload.playerUuid());
                     String action = payload.action();
+                    if (action.startsWith("rey:")) {
+                        com.example.client.rey.ReyClient.setPose(targetUuid, action.substring(4));
+                        return;
+                    }
                     if (action.equals("book_open") || action.equals("book_close")) {
                         setBookStand(targetUuid, action.equals("book_open"));
                         return;

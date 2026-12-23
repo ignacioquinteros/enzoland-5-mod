@@ -11,7 +11,8 @@
 		"EntityRenderDispatcherMixin",
 		"MannequinAccessor",
 		"GameRendererFovMixin",
-		"ClientMannequinAccessor"
+		"ClientMannequinAccessor",
+		"ReyDispatcherMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1
