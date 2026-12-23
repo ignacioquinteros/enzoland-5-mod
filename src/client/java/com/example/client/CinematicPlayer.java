@@ -1,0 +1,2000 @@
+package com.example.client;
+
+import com.example.client.gui.CinematicEditorScreen;
+import com.example.client.gui.CinematicScreen;
+import com.example.client.mixin.ClientMannequinAccessor;
+import com.example.client.mixin.MannequinAccessor;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.zigythebird.playeranimcore.animation.AnimationController;
+import com.zigythebird.playeranimcore.animation.layered.modifier.AbstractModifier;
+import com.zigythebird.playeranimcore.bones.PlayerAnimBone;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
+import net.minecraft.client.resources.sounds.SoundInstance;
+import net.minecraft.sounds.SoundEvent;
+import com.mojang.blaze3d.platform.NativeImage;
+import net.minecraft.client.entity.ClientMannequin;
+import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.minecraft.core.ClientAsset;
+import java.io.InputStream;
+import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.packs.resources.Resource;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.decoration.Mannequin;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.entity.player.PlayerSkin;
+import net.minecraft.world.item.component.ResolvableProfile;
+import net.minecraft.world.phys.Vec3;
+
+import java.io.IOException;
+import java.io.Reader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.stream.Stream;
+
+/**
+ * Reproductor de cinematicas. Lee un JSON de <carpeta del juego>/enzoland5/cinematics/<id>.json y lo ejecuta
+ * solo en el cliente: actores (entidades que el servidor no ve), recorridos, camara y eventos de animacion.
+ * Todos los tiempos estan en segundos. Con "anchor": "player" las posiciones son relativas a donde estas parado
+ * (x = derecha, y = arriba, z = adelante, yaw 0 = hacia donde mirabas); con "world" son coordenadas absolutas.
+ */
+public final class CinematicPlayer {
+
+    // ------------------------------------------------------------ datos
+    private record ActorDef(String mainHand, String offHand, String skin, String model, String type, int slot) {}
+    private record PosKey(double t, Vec3 pos, Double yaw) {}
+    private record CamKey(double t, Vec3 pos, float yaw, float pitch, Double fov, float shake, boolean cut, String ease, float fade) {}
+    private record Subtitle(double t, String speaker, String text, double duration) {}
+    /** Giro (en grados) de un hueso del actor en un instante: rx = cabeceo, ry = giro, rz = inclinacion. */
+    private record BoneKey(double t, String bone, float rx, float ry, float rz, float bend) {}
+    /** Sonido de la escena: musica o efecto que arranca en el instante t. */
+    private record AudioCue(double t, String sound, float volume) {}
+    /** Estado de los ojos desde el instante t: look = hacia donde miran, lids = parpados. */
+    private record EyeKey(double t, String look, String lids) {}
+    private record Event(double t, String actor, String anim) {}
+    private record Cam(Vec3 pos, float yaw, float pitch, Double fov, float shake, float fade) {}
+
+    private static class Cinematic {
+        String id;
+        double duration;
+        final Map<String, ActorDef> defs = new LinkedHashMap<>();
+        final Map<String, List<PosKey>> tracks = new LinkedHashMap<>();
+        final List<CamKey> camera = new ArrayList<>();
+        final List<Event> events = new ArrayList<>();
+        final List<Subtitle> subtitles = new ArrayList<>();
+        final Map<String, List<BoneKey>> poses = new LinkedHashMap<>();
+        final Set<String> idleOff = new HashSet<>(); // actores con el stand desactivado
+        final Map<String, Float> scales = new HashMap<>(); // escala de cada actor (1.0 = normal)
+        final List<AudioCue> audio = new ArrayList<>();
+        final Set<String> eyesOn = new HashSet<>();      // actores con el sistema de ojos activado
+        final Set<String> blinkOff = new HashSet<>();    // actores con el pestaneo automatico apagado
+        final Map<String, List<EyeKey>> eyeKeys = new LinkedHashMap<>();
+        boolean bars = true;
+        String anchorKind = "world";   // "world", "player" u "origin": para volver a guardar con las mismas coordenadas
+        Anchor anchor;
+    }
+
+    private static class Actor {
+        final String id;
+        final Mannequin entity;
+        final List<PosKey> keys;
+        Vec3 lastPos;
+        float yaw;
+        boolean sprinting;
+        boolean moving;
+        Identifier[] eyeFrames;   // las 7 skins compuestas (una por cuadro del atlas de ojos)
+        int eyeFrame = -1;
+        boolean eyesTried;
+        long nextBlinkMs, blinkStartMs;
+        final PoseModifier pose = new PoseModifier();
+        boolean poseAttached;
+
+        Actor(String id, Mannequin entity, List<PosKey> keys) {
+            this.id = id; this.entity = entity; this.keys = keys;
+        }
+    }
+
+    // ------------------------------------------------------------ estado
+    private static final double WALK_THRESHOLD_BPS = 0.3;   // bloques por segundo para considerar que camina
+    private static final double SPRINT_THRESHOLD_BPS = 4.5; // a partir de aca usa la animacion de correr
+    private static final float AUTO_TURN_DEGREES_PER_TICK = 20f;
+
+    private static boolean active = false;
+    private static Cinematic current;
+    private static long startMs;
+    private static boolean previousHideGui;
+    private static boolean guiHidden = false;
+    private static int nextFakeId = -1_000_000;
+    private static final List<Actor> actors = new ArrayList<>();
+    private static final Set<Integer> firedEvents = new HashSet<>();
+    private static final Set<Integer> firedSubtitles = new HashSet<>();
+    private static final Set<Integer> firedAudio = new HashSet<>();
+    private static final List<SoundInstance> activeSounds = new ArrayList<>();
+    private static double subtitleEnd = 0;
+
+    // --- modo editor: tiempo controlable (pausa y salto), camara libre y pantalla propia ---
+    private static boolean editing = false;
+    private static boolean paused = false;
+    private static double pausedAt = 0;
+    private static boolean freeCam = false;
+    private static Vec3 freePos = Vec3.ZERO;
+    private static float freeYaw = 0f, freePitch = 0f;
+    private static String pendingId = null;
+    private static int pendingTicks = 0;
+    private static List<UUID> pendingGroup = List.of();
+    private static List<UUID> currentGroup = List.of();
+
+    private CinematicPlayer() {}
+
+    public static boolean isActive() { return active; }
+
+    public static boolean isActor(Entity entity) {
+        for (Actor a : actors) if (a.entity == entity) return true;
+        return false;
+    }
+
+    public static Path folder() {
+        return FabricLoader.getInstance().getGameDir().resolve("enzoland5").resolve("cinematics");
+    }
+
+    public static List<String> listIds() {
+        List<String> ids = new ArrayList<>();
+        try {
+            Files.createDirectories(folder());
+            try (Stream<Path> files = Files.list(folder())) {
+                files.map(p -> p.getFileName().toString())
+                        .filter(n -> n.endsWith(".json"))
+                        .forEach(n -> ids.add(n.substring(0, n.length() - 5)));
+            }
+        } catch (IOException ignored) {}
+        Collections.sort(ids);
+        return ids;
+    }
+
+    private static void say(String text) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) mc.player.displayClientMessage(Component.literal("[cine] " + text), false);
+    }
+
+    // ------------------------------------------------------------ carga
+    private static final class Anchor {
+        final Vec3 origin;
+        final float baseYaw;
+        final Vec3 forward, right;
+
+        Anchor(Vec3 origin, float baseYaw) {
+            this.origin = origin;
+            this.baseYaw = baseYaw;
+            double r = Math.toRadians(baseYaw);
+            this.forward = new Vec3(-Math.sin(r), 0, Math.cos(r));
+            this.right = new Vec3(-Math.cos(r), 0, -Math.sin(r));
+        }
+    }
+
+    private static Vec3 toWorld(double x, double y, double z, Anchor anchor) {
+        if (anchor == null) return new Vec3(x, y, z);
+        return anchor.origin.add(anchor.right.scale(x)).add(0, y, 0).add(anchor.forward.scale(z));
+    }
+
+    private static float yawToWorld(double yaw, Anchor anchor) {
+        return (float) (anchor == null ? yaw : yaw + anchor.baseYaw);
+    }
+
+    private static Vec3 readVec(JsonArray a, Anchor anchor) {
+        return toWorld(a.get(0).getAsDouble(), a.get(1).getAsDouble(), a.get(2).getAsDouble(), anchor);
+    }
+
+    private static String str(JsonObject o, String key) {
+        return o.has(key) && !o.get(key).isJsonNull() ? o.get(key).getAsString() : null;
+    }
+
+    private static Cinematic load(String id, Anchor playerAnchor) throws IOException {
+        String text = CinematicCache.get(id); // si el servidor la mando, esa version tiene prioridad
+        if (text == null) {
+            Path file = folder().resolve(id + ".json");
+            if (!Files.exists(file)) throw new IOException("no existe " + file);
+            text = Files.readString(file);
+        }
+        JsonObject root = JsonParser.parseString(text).getAsJsonObject();
+
+        String anchorKind = str(root, "anchor");
+        Anchor anchor = null;
+        if ("player".equals(anchorKind)) {
+            anchor = playerAnchor;
+        } else if ("origin".equals(anchorKind)) {
+            JsonArray o = root.getAsJsonArray("origin");
+            anchor = new Anchor(new Vec3(o.get(0).getAsDouble(), o.get(1).getAsDouble(), o.get(2).getAsDouble()),
+                    root.has("origin_yaw") ? root.get("origin_yaw").getAsFloat() : 0f);
+        }
+        Cinematic c = new Cinematic();
+        c.id = id;
+        c.anchorKind = anchorKind == null ? "world" : anchorKind;
+        c.anchor = anchor;
+        c.duration = root.get("duration").getAsDouble();
+        c.bars = !root.has("bars") || root.get("bars").getAsBoolean();
+
+        if (root.has("actors")) {
+            for (Map.Entry<String, JsonElement> e : root.getAsJsonObject("actors").entrySet()) {
+                JsonObject o = e.getValue().getAsJsonObject();
+                c.defs.put(e.getKey(), new ActorDef(str(o, "main_hand"), str(o, "off_hand"), str(o, "skin"), str(o, "model"),
+                        str(o, "type"), o.has("slot") ? o.get("slot").getAsInt() : 0));
+                if (o.has("idle") && !o.get("idle").getAsBoolean()) c.idleOff.add(e.getKey());
+                if (o.has("scale")) c.scales.put(e.getKey(), o.get("scale").getAsFloat());
+                if (o.has("eyes") && o.get("eyes").getAsBoolean()) c.eyesOn.add(e.getKey());
+                if (o.has("blink") && !o.get("blink").getAsBoolean()) c.blinkOff.add(e.getKey());
+            }
+        }
+
+        if (root.has("tracks")) {
+            for (Map.Entry<String, JsonElement> e : root.getAsJsonObject("tracks").entrySet()) {
+                List<PosKey> keys = new ArrayList<>();
+                for (JsonElement el : e.getValue().getAsJsonArray()) {
+                    JsonObject o = el.getAsJsonObject();
+                    Double yaw = o.has("yaw") ? (double) yawToWorld(o.get("yaw").getAsDouble(), anchor) : null;
+                    keys.add(new PosKey(o.get("t").getAsDouble(), readVec(o.getAsJsonArray("pos"), anchor), yaw));
+                }
+                keys.sort(Comparator.comparingDouble(PosKey::t));
+                c.tracks.put(e.getKey(), keys);
+            }
+        }
+
+        if (root.has("camera")) {
+            for (JsonElement el : root.getAsJsonArray("camera")) {
+                JsonObject o = el.getAsJsonObject();
+                JsonArray rot = o.getAsJsonArray("rot");
+                c.camera.add(new CamKey(
+                        o.get("t").getAsDouble(),
+                        readVec(o.getAsJsonArray("pos"), anchor),
+                        yawToWorld(rot.get(0).getAsDouble(), anchor),
+                        rot.get(1).getAsFloat(),
+                        o.has("fov") ? o.get("fov").getAsDouble() : null,
+                        o.has("shake") ? o.get("shake").getAsFloat() : 0f,
+                        o.has("cut") && o.get("cut").getAsBoolean(),
+                        o.has("ease") ? o.get("ease").getAsString() : "linear",
+                        o.has("fade") ? o.get("fade").getAsFloat() : 0f));
+            }
+            c.camera.sort(Comparator.comparingDouble(CamKey::t));
+        }
+
+        if (root.has("events")) {
+            for (JsonElement el : root.getAsJsonArray("events")) {
+                JsonObject o = el.getAsJsonObject();
+                c.events.add(new Event(o.get("t").getAsDouble(), str(o, "actor"), str(o, "anim")));
+            }
+            c.events.sort(Comparator.comparingDouble(Event::t));
+        }
+
+        if (root.has("poses")) {
+            for (Map.Entry<String, JsonElement> e : root.getAsJsonObject("poses").entrySet()) {
+                List<BoneKey> list = new ArrayList<>();
+                for (JsonElement el : e.getValue().getAsJsonArray()) {
+                    JsonObject o = el.getAsJsonObject();
+                    JsonArray rot = o.getAsJsonArray("rot");
+                    list.add(new BoneKey(o.get("t").getAsDouble(), o.get("bone").getAsString(),
+                            rot.get(0).getAsFloat(), rot.get(1).getAsFloat(), rot.get(2).getAsFloat(),
+                            o.has("bend") ? o.get("bend").getAsFloat() : 0f));
+                }
+                list.sort(Comparator.comparingDouble(BoneKey::t));
+                c.poses.put(e.getKey(), list);
+            }
+        }
+
+        if (root.has("subtitles")) {
+            for (JsonElement el : root.getAsJsonArray("subtitles")) {
+                JsonObject o = el.getAsJsonObject();
+                String speaker = str(o, "speaker");
+                c.subtitles.add(new Subtitle(o.get("t").getAsDouble(), speaker == null ? "" : speaker,
+                        o.get("text").getAsString(), o.has("duration") ? o.get("duration").getAsDouble() : 3.0));
+            }
+            c.subtitles.sort(Comparator.comparingDouble(Subtitle::t));
+        }
+
+        if (root.has("audio")) {
+            for (JsonElement el : root.getAsJsonArray("audio")) {
+                JsonObject o = el.getAsJsonObject();
+                c.audio.add(new AudioCue(o.get("t").getAsDouble(), o.get("sound").getAsString(),
+                        o.has("volume") ? o.get("volume").getAsFloat() : 1.0f));
+            }
+            c.audio.sort(Comparator.comparingDouble(AudioCue::t));
+        }
+
+        if (root.has("eye_keys")) {
+            for (Map.Entry<String, JsonElement> e : root.getAsJsonObject("eye_keys").entrySet()) {
+                List<EyeKey> list = new ArrayList<>();
+                for (JsonElement el : e.getValue().getAsJsonArray()) {
+                    JsonObject o = el.getAsJsonObject();
+                    list.add(new EyeKey(o.get("t").getAsDouble(),
+                            o.has("look") ? o.get("look").getAsString() : "front",
+                            o.has("lids") ? o.get("lids").getAsString() : "open"));
+                }
+                list.sort(Comparator.comparingDouble(EyeKey::t));
+                c.eyeKeys.put(e.getKey(), list);
+            }
+        }
+        return c;
+    }
+
+    // ------------------------------------------------------------ control
+    public static void start(String id) {
+        start(id, List.of());
+    }
+
+    /** group: los jugadores que participan, en orden (el puesto 1 del JSON es el primero de la lista). */
+    public static void start(String id, List<UUID> group) {
+        try {
+            startInternal(id, group, false);
+        } catch (Exception e) {
+            report(e);
+            stop();
+        }
+    }
+
+    private static void startInternal(String id, List<UUID> group, boolean editor) {
+        Minecraft mc = Minecraft.getInstance();
+        ClientLevel level = mc.level;
+        if (level == null || mc.player == null) return;
+        stop();
+
+        Cinematic c;
+        try {
+            c = load(id, new Anchor(mc.player.position(), (float) Enzoland5CameraState.getCameraYaw()));
+        } catch (Exception e) {
+            say("No se pudo cargar '" + id + "': " + e.getMessage());
+            return;
+        }
+
+        for (Map.Entry<String, List<PosKey>> track : c.tracks.entrySet()) {
+            if (track.getValue().isEmpty()) continue;
+            ActorDef def = c.defs.get(track.getKey());
+            UUID playerUuid = null;
+            if (def != null && "player".equals(def.type())) {
+                int index = def.slot() - 1;
+                if (index < 0 || index >= group.size()) {
+                    say("Actor '" + track.getKey() + "' omitido: no hay jugador para el puesto " + def.slot()
+                            + " (en la escena hay " + group.size() + ").");
+                    continue; // no hay jugador para ese puesto: el actor no aparece
+                }
+                playerUuid = group.get(index);
+            }
+            Mannequin m = EntityType.MANNEQUIN.create(level, EntitySpawnReason.COMMAND);
+            if (m == null) { say("No se pudo crear el actor " + track.getKey()); continue; }
+
+            m.setId(nextFakeId--); // id propio, para no chocar con los de las entidades reales del servidor
+            PosKey first = track.getValue().get(0);
+            Actor actor = new Actor(track.getKey(), m, track.getValue());
+            actor.lastPos = first.pos();
+            actor.yaw = first.yaw() != null ? first.yaw().floatValue() : yawFacingNextKey(track.getValue());
+            m.setPos(first.pos().x, first.pos().y, first.pos().z);
+            applyYaw(actor);
+
+            if (def != null) {
+                giveItem(m, EquipmentSlot.MAINHAND, def.mainHand());
+                giveItem(m, EquipmentSlot.OFFHAND, def.offHand());
+                if (playerUuid != null) applyPlayerSkin(m, playerUuid);
+                else applySkin(m, def);
+            }
+            applyScale(m, track.getKey());
+            level.addEntity(m);
+            actors.add(actor);
+        }
+
+        current = c;
+        currentGroup = group;
+        if (!c.camera.isEmpty()) {
+            Vec3 cp = c.camera.get(0).pos();
+            say(String.format(Locale.ROOT, "Escena '%s': %d actor(es), camara inicial en %.0f, %.0f, %.0f.",
+                    id, actors.size(), cp.x, cp.y, cp.z));
+        }
+        firedEvents.clear();
+        firedSubtitles.clear();
+        subtitleEnd = 0;
+        previousHideGui = mc.options.hideGui;
+        mc.options.hideGui = true;
+        guiHidden = true;
+        firedAudio.clear();
+        startMs = System.currentTimeMillis();
+        active = true;
+        paused = false;
+        editing = editor;
+        if (editor) {
+            paused = true; // el editor arranca detenido en t=0, con la camara libre en el primer plano
+            pausedAt = 0;
+            freeCam = true;
+            freePos = c.camera.isEmpty() ? mc.player.getEyePosition() : c.camera.get(0).pos();
+            freeYaw = c.camera.isEmpty() ? (float) Enzoland5CameraState.getCameraYaw() : c.camera.get(0).yaw();
+            freePitch = c.camera.isEmpty() ? 10f : c.camera.get(0).pitch();
+            mc.execute(() -> { if (active) mc.setScreen(new CinematicEditorScreen()); });
+        } else {
+            freeCam = false;
+            // Se abre en el proximo ciclo: si la escena se lanza desde el chat, el chat se cierra recien despues del comando.
+            mc.execute(() -> { if (active) mc.setScreen(new CinematicScreen()); });
+        }
+    }
+
+    /** Abre el editor con la cinematica cargada, detenida en t=0 y con camara libre. Los puestos de jugador se asignan por nombre, como en el servidor. */
+    public static void startEditor(String id) {
+        try {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.level == null || mc.player == null) return;
+            List<UUID> group = new ArrayList<>();
+            mc.level.players().stream()
+                    .sorted(Comparator.comparing((AbstractClientPlayer p) -> p.getName().getString()))
+                    .forEach(p -> group.add(p.getUUID()));
+            startInternal(id, group, true);
+        } catch (Exception e) {
+            report(e);
+            stop();
+        }
+    }
+
+    public static void stop() {
+        Minecraft mc = Minecraft.getInstance();
+        for (Actor a : actors) a.entity.discard();
+        actors.clear();
+        active = false;
+        if (guiHidden) {
+            mc.options.hideGui = previousHideGui;
+            guiHidden = false;
+        }
+        stopSounds();
+        current = null;
+        subtitleEnd = 0;
+        pendingId = null;
+        editing = false;
+        paused = false;
+        freeCam = false;
+        DialogueHud.reset();
+        if (mc.screen instanceof CinematicScreen || mc.screen instanceof CinematicEditorScreen) mc.setScreen(null);
+    }
+
+    private static void giveItem(Mannequin m, EquipmentSlot slot, String itemId) {
+        if (itemId == null) return;
+        Item item = BuiltInRegistries.ITEM.getValue(Identifier.parse(itemId));
+        m.setItemSlot(slot, new ItemStack(item));
+    }
+
+    /**
+     * Skin propia desde una textura del mod / resource pack, sin cuentas de Mojang. Se arma el perfil con el mismo
+     * formato que usa el servidor en /data merge ({texture, model}) y se le pasa al Mannequin.
+     * "herrero" equivale a enzoland-5-mod:npc/herrero (textures/npc/herrero.png); tambien vale un id completo.
+     */
+    private static void applySkin(Mannequin m, ActorDef def) {
+        if (def.skin() == null) return;
+        String texture = def.skin().contains(":") ? def.skin() : "enzoland-5-mod:npc/" + def.skin();
+        CompoundTag tag = new CompoundTag();
+        tag.putString("texture", texture);
+        tag.putString("model", def.model() != null ? def.model() : "slim");
+
+        ResolvableProfile profile = ResolvableProfile.CODEC.parse(NbtOps.INSTANCE, tag).result().orElse(null);
+        if (profile == null) {
+            say("Skin invalida: " + texture);
+            return;
+        }
+        ((MannequinAccessor) (Object) m).invokeSetProfile(profile);
+    }
+
+    /** Lo llama el receptor del mensaje del servidor: arranca la cinematica dentro de delayTicks, con el grupo indicado (UUIDs separados por coma). */
+    public static void scheduleStart(String id, int delayTicks, String viewersCsv) {
+        List<UUID> group = new ArrayList<>();
+        for (String part : viewersCsv.split(",")) {
+            try {
+                if (!part.isBlank()) group.add(UUID.fromString(part.trim()));
+            } catch (IllegalArgumentException ignored) {}
+        }
+        pendingId = id;
+        pendingTicks = Math.max(1, delayTicks);
+        pendingGroup = group;
+    }
+
+    /** Skin de un jugador real para un actor: la del propio jugador si esta cargado, o la guardada de la sesion. */
+    private static void applyPlayerSkin(Mannequin m, UUID uuid) {
+        Minecraft mc = Minecraft.getInstance();
+        PlayerSkin skin = null;
+        if (mc.level != null && mc.level.getPlayerByUUID(uuid) instanceof AbstractClientPlayer player) {
+            skin = player.getSkin();
+        }
+        if (skin == null) skin = FeaturedPlayers.cachedSkin(uuid);
+        if (skin != null) ((ClientMannequinAccessor) (Object) m).invokeSetSkin(skin);
+    }
+
+    private static float yawFacingNextKey(List<PosKey> keys) {
+        if (keys.size() < 2) return 0f;
+        Vec3 d = keys.get(1).pos().subtract(keys.get(0).pos());
+        return (float) Math.toDegrees(Math.atan2(-d.x, d.z));
+    }
+
+    private static void applyYaw(Actor a) {
+        a.entity.setYRot(a.yaw);
+        a.entity.setYBodyRot(a.yaw);
+        a.entity.setYHeadRot(a.yaw);
+    }
+
+    private static double elapsed() { return paused ? pausedAt : (System.currentTimeMillis() - startMs) / 1000.0; }
+
+    /** Se llama una vez por tick del cliente. */
+    public static void tick() {
+        if (pendingId != null && --pendingTicks <= 0) { // el servidor pidio arrancar en N ticks: todos arrancan juntos
+            String id = pendingId;
+            List<UUID> group = pendingGroup;
+            pendingId = null;
+            start(id, group);
+        }
+        if (!active) {
+            if (!actors.isEmpty() || guiHidden) stop(); // limpieza si algo la corto en pleno frame
+            return;
+        }
+        try {
+            tickInternal();
+        } catch (Exception e) {
+            report(e);
+            stop();
+        }
+    }
+
+    private static void tickInternal() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null || mc.player == null || current == null) { stop(); return; }
+
+        double t = elapsed();
+        if (t >= current.duration) {
+            if (!editing) { stop(); return; }
+            paused = true; // en el editor la escena queda detenida en el final
+            pausedAt = current.duration;
+            t = current.duration;
+        }
+
+        for (Actor a : actors) {
+            Vec3 pos = evalPos(a.keys, t);
+            Vec3 delta = pos.subtract(a.lastPos);
+            double speed = delta.horizontalDistance() / 0.05; // bloques por segundo
+
+            Double keyYaw = evalYaw(a.keys, t);
+            if (keyYaw != null) {
+                a.yaw = keyYaw.floatValue();
+            } else if (speed > WALK_THRESHOLD_BPS) {
+                float target = (float) Math.toDegrees(Math.atan2(-delta.x, delta.z));
+                a.yaw = turnToward(a.yaw, target, AUTO_TURN_DEGREES_PER_TICK);
+            }
+
+            a.entity.setPos(pos.x, pos.y, pos.z);
+            applyYaw(a);
+            a.entity.setDeltaMovement(delta);
+            // La capa de movimiento de PAL lee esto para elegir entre quieto, caminar y correr.
+            a.entity.walkAnimation.setSpeed(speed > WALK_THRESHOLD_BPS ? 1.0f : 0.0f);
+            boolean sprint = speed > SPRINT_THRESHOLD_BPS;
+            if (sprint != a.sprinting) { // solo cuando cambia, para no tocar los atributos del actor en cada tick
+                a.entity.setSprinting(sprint);
+                a.sprinting = sprint;
+            }
+            a.lastPos = pos;
+            a.moving = speed > WALK_THRESHOLD_BPS;
+        }
+
+        for (Actor a : actors) {
+            attachPose(a);
+            updatePose(a, t);
+            updateEyes(a, t);
+        }
+
+        for (int i = 0; i < current.events.size(); i++) {
+            Event ev = current.events.get(i);
+            if (ev.t() > t || !firedEvents.add(i)) continue;
+            for (Actor a : actors) {
+                if (a.id.equals(ev.actor()) && ev.anim() != null) {
+                    Enzoland5MODClient.triggerActionAnimation(a.entity.getUUID(), ev.anim(), false, 1.0f);
+                }
+            }
+        }
+
+        for (int i = 0; i < current.subtitles.size(); i++) {
+            Subtitle sub = current.subtitles.get(i);
+            if (sub.t() > t || !firedSubtitles.add(i)) continue;
+            DialogueHud.show(sub.speaker(), sub.text(), (int) Math.round(sub.duration() * 20));
+            subtitleEnd = t + sub.duration();
+        }
+        if (subtitleEnd > 0 && t >= subtitleEnd) {
+            DialogueHud.hide();
+            subtitleEnd = 0;
+        }
+
+        if (!paused) { // en el editor, con la escena detenida no suena nada
+            for (int i = 0; i < current.audio.size(); i++) {
+                AudioCue cue = current.audio.get(i);
+                if (cue.t() > t || !firedAudio.add(i)) continue;
+                playSound(cue.sound(), cue.volume());
+            }
+        }
+    }
+
+    private static float turnToward(float current, float target, float maxStep) {
+        float diff = ((target - current + 180f) % 360f + 360f) % 360f - 180f;
+        return current + Math.max(-maxStep, Math.min(maxStep, diff));
+    }
+
+    // ------------------------------------------------------------ evaluacion de recorridos
+    private static Vec3 evalPos(List<PosKey> keys, double t) {
+        if (t <= keys.get(0).t()) return keys.get(0).pos();
+        PosKey last = keys.get(keys.size() - 1);
+        if (t >= last.t()) return last.pos();
+        for (int i = 0; i < keys.size() - 1; i++) {
+            PosKey a = keys.get(i), b = keys.get(i + 1);
+            if (t >= a.t() && t < b.t()) {
+                double u = (t - a.t()) / (b.t() - a.t());
+                return a.pos().lerp(b.pos(), u);
+            }
+        }
+        return last.pos();
+    }
+
+    private static Double evalYaw(List<PosKey> keys, double t) {
+        if (t <= keys.get(0).t()) return keys.get(0).yaw();
+        PosKey last = keys.get(keys.size() - 1);
+        if (t >= last.t()) return last.yaw();
+        for (int i = 0; i < keys.size() - 1; i++) {
+            PosKey a = keys.get(i), b = keys.get(i + 1);
+            if (t >= a.t() && t < b.t()) {
+                if (a.yaw() == null || b.yaw() == null) return null; // sin yaw explicito: mira hacia donde camina
+                double u = (t - a.t()) / (b.t() - a.t());
+                return a.yaw() + angleDiff(b.yaw(), a.yaw()) * u;
+            }
+        }
+        return last.yaw();
+    }
+
+    private static double angleDiff(double to, double from) {
+        return ((to - from + 180.0) % 360.0 + 360.0) % 360.0 - 180.0;
+    }
+
+    // ------------------------------------------------------------ camara (se lee en cada frame desde CameraMixin)
+    private static double ease(String type, double u) {
+        return switch (type) {
+            case "smooth" -> u * u * (3 - 2 * u);
+            case "in" -> u * u;
+            case "out" -> 1 - (1 - u) * (1 - u);
+            default -> u;
+        };
+    }
+
+    private static Vec3 catmullRom(Vec3 p0, Vec3 p1, Vec3 p2, Vec3 p3, double u) {
+        double u2 = u * u, u3 = u2 * u;
+        return new Vec3(
+                cr(p0.x, p1.x, p2.x, p3.x, u, u2, u3),
+                cr(p0.y, p1.y, p2.y, p3.y, u, u2, u3),
+                cr(p0.z, p1.z, p2.z, p3.z, u, u2, u3));
+    }
+
+    private static double cr(double p0, double p1, double p2, double p3, double u, double u2, double u3) {
+        return 0.5 * ((2 * p1) + (-p0 + p2) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 + (-p0 + 3 * p1 - 3 * p2 + p3) * u3);
+    }
+
+    private static Cam fromKey(CamKey k) {
+        return new Cam(k.pos(), k.yaw(), k.pitch(), k.fov(), k.shake(), k.fade());
+    }
+
+    private static Cam evalCamera() {
+        List<CamKey> keys = current.camera;
+        double t = elapsed();
+        if (keys.isEmpty()) {
+            Vec3 p = Minecraft.getInstance().player.getEyePosition();
+            return new Cam(p, 0f, 0f, null, 0f, 0f);
+        }
+        if (t <= keys.get(0).t()) return fromKey(keys.get(0));
+        CamKey last = keys.get(keys.size() - 1);
+        if (t >= last.t()) return fromKey(last);
+
+        for (int i = 0; i < keys.size() - 1; i++) {
+            CamKey a = keys.get(i), b = keys.get(i + 1);
+            if (t < a.t() || t >= b.t()) continue;
+            if (b.cut()) return fromKey(a); // corte directo: se mantiene el plano hasta el instante del corte
+
+            double e = ease(a.ease(), (t - a.t()) / (b.t() - a.t()));
+            Vec3 p0 = (i > 0 && !a.cut()) ? keys.get(i - 1).pos() : a.pos();
+            Vec3 p3 = (i + 2 < keys.size() && !keys.get(i + 2).cut()) ? keys.get(i + 2).pos() : b.pos();
+            Vec3 pos = catmullRom(p0, a.pos(), b.pos(), p3, e);
+
+            float yaw = (float) (a.yaw() + angleDiff(b.yaw(), a.yaw()) * e);
+            float pitch = (float) (a.pitch() + (b.pitch() - a.pitch()) * e);
+            Double fov = a.fov();
+            if (a.fov() != null && b.fov() != null) {
+                fov = a.fov() + (b.fov() - a.fov()) * e;
+            }
+            float shake = (float) (a.shake() + (b.shake() - a.shake()) * e);
+            float fade = (float) (a.fade() + (b.fade() - a.fade()) * e);
+            return new Cam(pos, yaw, pitch, fov, shake, fade);
+        }
+        return fromKey(last);
+    }
+
+    private static Cam evalCameraSafe() {
+        try {
+            return evalCamera();
+        } catch (RuntimeException e) {
+            report(e);
+            active = false; // el proximo tick limpia los actores y devuelve el HUD
+            Minecraft mc = Minecraft.getInstance();
+            return new Cam(mc.player.getEyePosition(), mc.player.getYRot(), mc.player.getXRot(), null, 0f, 0f);
+        }
+    }
+
+    private static void report(Exception e) {
+        say("ERROR en la cinematica: " + e);
+        e.printStackTrace();
+    }
+
+    // ------------------------------------------------------------ API del editor
+    public static boolean isEditing() { return editing; }
+    public static boolean isPaused() { return paused; }
+    public static boolean isFreeCam() { return freeCam; }
+    public static float freeYaw() { return freeYaw; }
+    public static float freePitch() { return freePitch; }
+
+    /** Alterna reproducir / pausar. Si estaba detenida al final, vuelve a empezar. */
+    public static void togglePause() {
+        if (current == null) return;
+        if (paused) {
+            if (pausedAt >= current.duration - 0.01) seek(0);
+            startMs = System.currentTimeMillis() - (long) (pausedAt * 1000);
+            paused = false;
+        } else {
+            pausedAt = elapsed();
+            paused = true;
+            stopSounds();
+        }
+    }
+
+    public static void pausePlayback() {
+        if (current != null && !paused) {
+            pausedAt = elapsed();
+            paused = true;
+            stopSounds();
+        }
+    }
+
+    /** Salta a un instante de la escena: reposiciona actores, subtitulos y eventos como si la escena hubiera llegado hasta ahi. */
+    public static void seek(double target) {
+        if (current == null) return;
+        double t = Math.max(0.0, Math.min(current.duration, target));
+        if (paused) pausedAt = t;
+        else startMs = System.currentTimeMillis() - (long) (t * 1000);
+
+        firedEvents.clear();
+        firedSubtitles.clear();
+        subtitleEnd = 0;
+        DialogueHud.reset();
+        stopSounds();
+        firedAudio.clear();
+        for (int i = 0; i < current.audio.size(); i++) {
+            if (current.audio.get(i).t() <= t) firedAudio.add(i);
+        }
+        for (int i = 0; i < current.events.size(); i++) {
+            if (current.events.get(i).t() <= t) firedEvents.add(i);
+        }
+        for (int i = 0; i < current.subtitles.size(); i++) {
+            Subtitle sub = current.subtitles.get(i);
+            if (sub.t() > t) continue;
+            firedSubtitles.add(i);
+            if (t < sub.t() + sub.duration()) {
+                DialogueHud.show(sub.speaker(), sub.text(), (int) Math.round(sub.duration() * 20));
+                subtitleEnd = sub.t() + sub.duration();
+            }
+        }
+
+        for (Actor a : actors) {
+            Vec3 pos = evalPos(a.keys, t);
+            a.lastPos = pos;
+            Double keyYaw = evalYaw(a.keys, t);
+            if (keyYaw != null) a.yaw = keyYaw.floatValue();
+            a.entity.setPos(pos.x, pos.y, pos.z);
+            applyYaw(a);
+            a.entity.setDeltaMovement(Vec3.ZERO);
+            a.entity.walkAnimation.setSpeed(0f);
+            attachPose(a);
+            updatePose(a, t);
+            updateEyes(a, t);
+        }
+    }
+
+    /** Camara libre del editor. Al activarla arranca desde donde esta la camara de la escena en ese momento. */
+    public static void setFreeCam(boolean on) {
+        if (on && !freeCam && current != null) {
+            Cam c = evalCameraSafe();
+            freePos = c.pos();
+            freeYaw = c.yaw();
+            freePitch = c.pitch();
+        }
+        freeCam = on;
+    }
+
+    public static void moveFreeCam(double dx, double dy, double dz) { freePos = freePos.add(dx, dy, dz); }
+
+    public static void rotateFreeCam(float dYaw, float dPitch) {
+        freeYaw += dYaw;
+        freePitch = Math.max(-90f, Math.min(90f, freePitch + dPitch));
+    }
+
+    public static List<Double> cameraKeyTimes() {
+        List<Double> times = new ArrayList<>();
+        if (current != null) for (CamKey k : current.camera) times.add(k.t());
+        return times;
+    }
+
+    public static List<Double> subtitleTimes() {
+        List<Double> times = new ArrayList<>();
+        if (current != null) for (Subtitle sub : current.subtitles) times.add(sub.t());
+        return times;
+    }
+
+    public static List<Double> eventTimes() {
+        List<Double> times = new ArrayList<>();
+        if (current != null) for (Event ev : current.events) times.add(ev.t());
+        return times;
+    }
+
+    // ------------------------------------------------------------ subtitulos y audio
+    public record SubtitleInfo(double t, String speaker, String text, double duration) {}
+    public record AudioInfo(double t, String sound, float volume) {}
+
+    public static int subtitleCount() { return current == null ? 0 : current.subtitles.size(); }
+
+    public static SubtitleInfo subtitleInfo(int i) {
+        if (current == null || i < 0 || i >= current.subtitles.size()) return null;
+        Subtitle sub = current.subtitles.get(i);
+        return new SubtitleInfo(sub.t(), sub.speaker(), sub.text(), sub.duration());
+    }
+
+    private static int replaceSubtitle(int i, Subtitle ns) {
+        current.subtitles.set(i, ns);
+        current.subtitles.sort(Comparator.comparingDouble(Subtitle::t));
+        int index = current.subtitles.indexOf(ns);
+        seek(elapsed()); // los indices cambiaron: se recalcula que subtitulo corresponde mostrar ahora
+        return index;
+    }
+
+    /** Agrega un subtitulo en el instante t. La duracion se calcula segun el largo del texto y se puede ajustar. */
+    public static int addSubtitle(double t, String speaker, String text) {
+        if (current == null) return -1;
+        double duration = round2(Math.max(2.0, text.length() / 14.0 + 1.0));
+        Subtitle ns = new Subtitle(round2(t), speaker, text, duration);
+        current.subtitles.add(ns);
+        current.subtitles.sort(Comparator.comparingDouble(Subtitle::t));
+        int index = current.subtitles.indexOf(ns);
+        seek(elapsed());
+        return index;
+    }
+
+    public static int setSubtitleText(int i, String text) {
+        SubtitleInfo s = subtitleInfo(i);
+        return s == null ? i : replaceSubtitle(i, new Subtitle(s.t(), s.speaker(), text, s.duration()));
+    }
+
+    public static int setSubtitleSpeaker(int i, String speaker) {
+        SubtitleInfo s = subtitleInfo(i);
+        return s == null ? i : replaceSubtitle(i, new Subtitle(s.t(), speaker, s.text(), s.duration()));
+    }
+
+    /** field: "t" o "duration". */
+    public static int adjustSubtitle(int i, String field, double delta) {
+        SubtitleInfo s = subtitleInfo(i);
+        if (s == null) return i;
+        double t = field.equals("t") ? round2(Math.max(0.0, Math.min(current.duration, s.t() + delta))) : s.t();
+        double d = field.equals("duration") ? round2(Math.max(0.5, s.duration() + delta)) : s.duration();
+        return replaceSubtitle(i, new Subtitle(t, s.speaker(), s.text(), d));
+    }
+
+    public static void deleteSubtitle(int i) {
+        if (current == null || i < 0 || i >= current.subtitles.size()) return;
+        current.subtitles.remove(i);
+        seek(elapsed());
+    }
+
+    public static int audioCount() { return current == null ? 0 : current.audio.size(); }
+
+    public static AudioInfo audioInfo(int i) {
+        if (current == null || i < 0 || i >= current.audio.size()) return null;
+        AudioCue cue = current.audio.get(i);
+        return new AudioInfo(cue.t(), cue.sound(), cue.volume());
+    }
+
+    public static List<Double> audioTimes() {
+        List<Double> times = new ArrayList<>();
+        if (current != null) for (AudioCue cue : current.audio) times.add(cue.t());
+        return times;
+    }
+
+    private static int replaceAudio(int i, AudioCue nc) {
+        current.audio.set(i, nc);
+        current.audio.sort(Comparator.comparingDouble(AudioCue::t));
+        int index = current.audio.indexOf(nc);
+        seek(elapsed());
+        return index;
+    }
+
+    public static int addAudio(double t, String sound) {
+        if (current == null) return -1;
+        AudioCue nc = new AudioCue(round2(t), sound, 1.0f);
+        current.audio.add(nc);
+        current.audio.sort(Comparator.comparingDouble(AudioCue::t));
+        int index = current.audio.indexOf(nc);
+        seek(elapsed());
+        return index;
+    }
+
+    /** field: "t" o "volume". */
+    public static int adjustAudio(int i, String field, double delta) {
+        AudioInfo a = audioInfo(i);
+        if (a == null) return i;
+        double t = field.equals("t") ? round2(Math.max(0.0, Math.min(current.duration, a.t() + delta))) : a.t();
+        float v = field.equals("volume") ? (float) Math.max(0.0, Math.min(2.0, round2(a.volume() + delta))) : a.volume();
+        return replaceAudio(i, new AudioCue(t, a.sound(), v));
+    }
+
+    public static void deleteAudio(int i) {
+        if (current == null || i < 0 || i >= current.audio.size()) return;
+        current.audio.remove(i);
+        seek(elapsed());
+    }
+
+    /** Sonidos disponibles: los eventos "music.*", "fx.*" y "dialog.*" del sounds.json del mod. */
+    public static List<String> availableSounds() {
+        List<String> ids = new ArrayList<>();
+        try {
+            var resource = Minecraft.getInstance().getResourceManager()
+                    .getResource(Identifier.fromNamespaceAndPath("enzoland-5-mod", "sounds.json"));
+            if (resource.isPresent()) {
+                try (Reader reader = resource.get().openAsReader()) {
+                    JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
+                    for (String key : root.keySet()) {
+                        if (key.startsWith("music.") || key.startsWith("fx.") || key.startsWith("dialog.")) {
+                            ids.add("enzoland-5-mod:" + key);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        Collections.sort(ids);
+        return ids;
+    }
+
+    public static void playSound(String id, float volume) {
+        Minecraft mc = Minecraft.getInstance();
+        try {
+            SoundEvent event = SoundEvent.createVariableRangeEvent(Identifier.parse(id));
+            SoundInstance instance = id.contains(":music.")
+                    ? SimpleSoundInstance.forMusic(event)
+                    : SimpleSoundInstance.forUI(event, 1.0f, volume);
+            mc.getSoundManager().play(instance);
+            activeSounds.add(instance);
+        } catch (Exception e) {
+            say("No se pudo reproducir " + id + ": " + e.getMessage());
+        }
+    }
+
+    public static void previewSound(String id, float volume) { playSound(id, volume); }
+
+    private static void stopSounds() {
+        Minecraft mc = Minecraft.getInstance();
+        for (SoundInstance instance : activeSounds) mc.getSoundManager().stop(instance);
+        activeSounds.clear();
+    }
+
+    // ------------------------------------------------------------ ojos (pestaneo, pupilas, parpados)
+    // Cada skin con ojos tiene un atlas <skin>_eyes.png: 7 cuadros de 8x8 en fila, que reemplazan la cara:
+    //   0 abiertos | 1 entornados | 2 cerrados | 3 pupilas a la izquierda | 4 a la derecha | 5 arriba | 6 abajo
+    // (izquierda y derecha son las de la imagen, tal como se ve la cara de frente).
+    private static final int EYE_FRAMES = 7;
+    private static final String[] LOOKS = {"front", "left", "right", "up", "down", "camera"};
+    private static final String[] LIDS = {"open", "half", "closed"};
+    private static final Map<String, Identifier[]> EYE_CACHE = new HashMap<>();
+
+    public record EyeInfo(boolean on, boolean blink, boolean atlas, String look, String lids, String atlasName) {}
+
+    private static Identifier skinTextureId(ActorDef def) {
+        if (def == null || def.skin() == null || "player".equals(def.type())) return null;
+        String s = def.skin();
+        return s.contains(":") ? Identifier.parse(s) : Identifier.fromNamespaceAndPath("enzoland-5-mod", "npc/" + s);
+    }
+
+    private static Identifier textureFile(Identifier id, String suffix) {
+        return id.withPath(path -> "textures/" + path + suffix + ".png");
+    }
+
+    private static String[] eyeStateAt(String id, double t) {
+        String look = "front", lids = "open";
+        List<EyeKey> keys = current.eyeKeys.get(id);
+        if (keys != null) {
+            for (EyeKey k : keys) {
+                if (k.t() <= t) { look = k.look(); lids = k.lids(); }
+                else break;
+            }
+        }
+        return new String[]{look, lids};
+    }
+
+    public static EyeInfo eyeInfo(String id, double t) {
+        if (current == null) return new EyeInfo(false, true, false, "front", "open", "");
+        ActorDef def = current.defs.get(id);
+        Identifier skin = skinTextureId(def);
+        boolean atlas = skin != null
+                && Minecraft.getInstance().getResourceManager().getResource(textureFile(skin, "_eyes")).isPresent();
+        String atlasName = skin == null ? "(sin skin propia)" : skin.getPath().replace("npc/", "") + "_eyes.png";
+        String[] state = eyeStateAt(id, t);
+        return new EyeInfo(current.eyesOn.contains(id), !current.blinkOff.contains(id), atlas, state[0], state[1], atlasName);
+    }
+
+    public static void toggleEyes(String id) {
+        if (current == null) return;
+        if (!current.eyesOn.remove(id)) current.eyesOn.add(id);
+        spawnActorEntity(id); // se vuelve a crear: asi recupera su skin original si se apagan los ojos
+    }
+
+    public static void toggleBlink(String id) {
+        if (current == null) return;
+        if (!current.blinkOff.remove(id)) current.blinkOff.add(id);
+    }
+
+    private static int indexIn(String[] values, String value) {
+        for (int i = 0; i < values.length; i++) if (values[i].equals(value)) return i;
+        return 0;
+    }
+
+    private static void setEyeKey(String id, double t, String look, String lids) {
+        List<EyeKey> keys = current.eyeKeys.computeIfAbsent(id, k -> new ArrayList<>());
+        for (int i = 0; i < keys.size(); i++) {
+            if (Math.abs(keys.get(i).t() - t) < 0.05) {
+                keys.set(i, new EyeKey(keys.get(i).t(), look, lids));
+                return;
+            }
+        }
+        keys.add(new EyeKey(round2(t), look, lids));
+        keys.sort(Comparator.comparingDouble(EyeKey::t));
+    }
+
+    /** Cambia hacia donde miran los ojos desde el instante t: frente, izquierda, derecha, arriba, abajo, camara. */
+    public static void cycleEyeLook(String id, double t) {
+        if (current == null) return;
+        String[] state = eyeStateAt(id, t);
+        setEyeKey(id, t, LOOKS[(indexIn(LOOKS, state[0]) + 1) % LOOKS.length], state[1]);
+    }
+
+    /** Cambia los parpados desde el instante t: normales, entornados, cerrados. */
+    public static void cycleEyeLids(String id, double t) {
+        if (current == null) return;
+        String[] state = eyeStateAt(id, t);
+        setEyeKey(id, t, state[0], LIDS[(indexIn(LIDS, state[1]) + 1) % LIDS.length]);
+    }
+
+    public static void deleteEyeKeyNear(String id, double t) {
+        if (current == null) return;
+        List<EyeKey> keys = current.eyeKeys.get(id);
+        if (keys == null) return;
+        int best = -1;
+        double bestDistance = 0.25;
+        for (int i = 0; i < keys.size(); i++) {
+            double d = Math.abs(keys.get(i).t() - t);
+            if (d <= bestDistance) { bestDistance = d; best = i; }
+        }
+        if (best >= 0) keys.remove(best);
+    }
+
+    public static List<Double> eyeKeyTimes(String id) {
+        List<Double> times = new ArrayList<>();
+        if (current != null && current.eyeKeys.containsKey(id)) for (EyeKey k : current.eyeKeys.get(id)) times.add(k.t());
+        return times;
+    }
+
+    /** Arma las 7 skins del actor: la skin original con la cara reemplazada por cada cuadro del atlas. */
+    private static Identifier[] buildEyeFrames(ActorDef def) {
+        Identifier skin = skinTextureId(def);
+        if (skin == null) return null;
+        String key = skin.toString();
+        Identifier[] cached = EYE_CACHE.get(key);
+        if (cached != null) return cached;
+
+        Minecraft mc = Minecraft.getInstance();
+        var baseResource = mc.getResourceManager().getResource(textureFile(skin, ""));
+        var atlasResource = mc.getResourceManager().getResource(textureFile(skin, "_eyes"));
+        if (baseResource.isEmpty() || atlasResource.isEmpty()) return null;
+
+        try (InputStream baseIn = baseResource.get().open(); InputStream atlasIn = atlasResource.get().open()) {
+            NativeImage base = NativeImage.read(baseIn);
+            NativeImage atlas = NativeImage.read(atlasIn);
+            int scale = Math.max(1, base.getWidth() / 64); // skins de mas resolucion: cada pixel de 64x64 vale "scale" pixeles
+            int tile = 8 * scale;                           // la cara mide 8x8 y empieza en (8, 8)
+            int available = Math.min(EYE_FRAMES, atlas.getWidth() / tile);
+            Identifier[] ids = new Identifier[EYE_FRAMES];
+
+            for (int f = 0; f < available; f++) {
+                NativeImage composed = new NativeImage(base.getWidth(), base.getHeight(), false);
+                for (int y = 0; y < base.getHeight(); y++) {
+                    for (int x = 0; x < base.getWidth(); x++) composed.setPixel(x, y, base.getPixel(x, y));
+                }
+                for (int y = 0; y < tile; y++) {
+                    for (int x = 0; x < tile; x++) {
+                        int argb = atlas.getPixel(f * tile + x, y);
+                        if (((argb >>> 24) & 0xFF) == 0) continue; // pixel transparente del atlas: se conserva el de la skin
+                        composed.setPixel(tile + x, tile + y, argb);
+                    }
+                }
+                String path = ("eyes/" + key.replace(':', '_').replace('/', '_') + "_" + f).toLowerCase(Locale.ROOT);
+                Identifier id = Identifier.fromNamespaceAndPath("enzoland5-dynamic", path);
+                DynamicTexture texture = new DynamicTexture(() -> id.toString(), composed);
+                mc.getTextureManager().register(id, texture);
+                ids[f] = id;
+            }
+            base.close();
+            atlas.close();
+            EYE_CACHE.put(key, ids);
+            return ids;
+        } catch (Exception e) {
+            say("No se pudieron armar los ojos de la skin: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /** Cuadro del atlas segun hacia donde mira: si es "camara", se calcula con la posicion de la camara. */
+    private static int lookFrame(String look, Actor a) {
+        switch (look) {
+            case "left": return 3;
+            case "right": return 4;
+            case "up": return 5;
+            case "down": return 6;
+            case "camera": {
+                Vec3 head = a.entity.position().add(0, 1.62 * current.scales.getOrDefault(a.id, 1.0f), 0);
+                Vec3 cam = cameraPosition();
+                double dx = cam.x - head.x, dy = cam.y - head.y, dz = cam.z - head.z;
+                double relative = angleDiff(Math.toDegrees(Math.atan2(-dx, dz)), a.yaw); // + = la camara esta a la derecha del actor
+                double pitch = Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
+                if (Math.abs(relative) > 25) return relative > 0 ? 3 : 4; // las pupilas van hacia su derecha = izquierda de la imagen
+                if (pitch > 15) return 5;
+                if (pitch < -15) return 6;
+                return 0;
+            }
+            default: return 0;
+        }
+    }
+
+    private static void updateEyes(Actor a, double t) {
+        if (!current.eyesOn.contains(a.id)) return;
+        if (!(a.entity instanceof ClientMannequin cm)) return;
+        PlayerSkin now = cm.getSkin();
+        if (now == ClientMannequin.DEFAULT_SKIN) return; // la skin propia todavia se esta resolviendo
+
+        if (a.eyeFrames == null) {
+            if (a.eyesTried) return;
+            a.eyesTried = true;
+            a.eyeFrames = buildEyeFrames(current.defs.get(a.id));
+            if (a.eyeFrames == null) return;
+        }
+
+        String[] state = eyeStateAt(a.id, t);
+        long nowMs = System.currentTimeMillis();
+        if (a.nextBlinkMs == 0) a.nextBlinkMs = nowMs + 2500 + (long) (Math.random() * 3500);
+        if (!current.blinkOff.contains(a.id) && state[1].equals("open") && nowMs >= a.nextBlinkMs) {
+            a.blinkStartMs = nowMs; // pestaneo: unos 240 ms (entornado, cerrado, entornado)
+            a.nextBlinkMs = nowMs + 2500 + (long) (Math.random() * 3500);
+        }
+        long blinkElapsed = nowMs - a.blinkStartMs;
+        boolean blinking = a.blinkStartMs != 0 && blinkElapsed < 240;
+
+        int frame;
+        if (state[1].equals("closed")) frame = 2;
+        else if (state[1].equals("half")) frame = 1;
+        else if (blinking) frame = (blinkElapsed < 60 || blinkElapsed >= 180) ? 1 : 2;
+        else frame = lookFrame(state[0], a);
+
+        if (frame == a.eyeFrame) return;
+        Identifier id = a.eyeFrames[frame] != null ? a.eyeFrames[frame] : a.eyeFrames[0];
+        if (id == null) return;
+        ((ClientMannequinAccessor) (Object) cm).invokeSetSkin(
+                new PlayerSkin(new ClientAsset.ResourceTexture(id, id), now.cape(), now.elytra(), now.model(), false));
+        a.eyeFrame = frame;
+    }
+
+    // ------------------------------------------------------------ poses de huesos
+    public static final String[] POSE_BONES = {"head", "torso", "right_arm", "left_arm", "right_leg", "left_leg"};
+
+    /** Suma giros y doblez a los huesos del actor por encima de su animacion (cabeza, torso, brazos, piernas). */
+    private static final class PoseModifier extends AbstractModifier {
+        private final Map<String, float[]> offsets = new HashMap<>();
+        boolean suppressBase = false; // true = se ignora la animacion de base (el "stand") y queda solo la pose
+
+        private static boolean reported = false;
+
+        void clear() { offsets.clear(); }
+
+        void set(String bone, float rx, float ry, float rz, float bend) {
+            offsets.put(bone, new float[]{rx, ry, rz, bend});
+        }
+
+        @Override
+        public PlayerAnimBone get3DTransform(PlayerAnimBone bone) {
+            // Siempre se llama a la animacion de base: asi la libreria sigue "duena" del hueso y no entra el movimiento de Minecraft.
+            // Con el stand desactivado se deja el hueso en cero y solo cuenta la pose.
+            PlayerAnimBone result = super.get3DTransform(bone);
+            if (suppressBase) {
+                result.rotX = 0f;
+                result.rotY = 0f;
+                result.rotZ = 0f;
+                result.bend = 0f;
+            }
+            float[] off = offsets.get(result.getName());
+            if (off != null) {
+                result.rotX += off[0];
+                result.rotY += off[1];
+                result.rotZ += off[2];
+                result.bend += off[3];
+            }
+            if (!reported) {
+                reported = true;
+                System.out.println("[DEBUG] PoseModifier recibe huesos de tipo: " + result.getClass().getName());
+            }
+            return result;
+        }
+    }
+
+    /** Engancha el modificador de pose a la capa de movimiento del actor (cuando PAL ya la creo). */
+    private static void attachPose(Actor a) {
+        if (a.poseAttached) return;
+        AnimationController controller = Enzoland5MODClient.movementController(a.entity.getUUID());
+        if (controller == null) return;
+        controller.addModifier(a.pose, 0);
+        a.poseAttached = true;
+    }
+
+    /** Calcula el valor (en grados) de un hueso en el instante t. Devuelve false si ese hueso no tiene claves. */
+    private static boolean evalBone(List<BoneKey> all, String bone, double t, float[] out) {
+        List<BoneKey> l = new ArrayList<>();
+        for (BoneKey k : all) if (k.bone().equals(bone)) l.add(k);
+        if (l.isEmpty()) return false;
+
+        BoneKey first = l.get(0), last = l.get(l.size() - 1);
+        BoneKey hold = t <= first.t() ? first : (t >= last.t() ? last : null);
+        if (hold != null) {
+            out[0] = hold.rx(); out[1] = hold.ry(); out[2] = hold.rz(); out[3] = hold.bend();
+            return true;
+        }
+        for (int i = 0; i < l.size() - 1; i++) {
+            BoneKey a = l.get(i), b = l.get(i + 1);
+            if (t >= a.t() && t < b.t()) {
+                double u = (t - a.t()) / (b.t() - a.t());
+                u = u * u * (3 - 2 * u); // suave
+                out[0] = (float) (a.rx() + (b.rx() - a.rx()) * u);
+                out[1] = (float) (a.ry() + (b.ry() - a.ry()) * u);
+                out[2] = (float) (a.rz() + (b.rz() - a.rz()) * u);
+                out[3] = (float) (a.bend() + (b.bend() - a.bend()) * u);
+                return true;
+            }
+        }
+        out[0] = last.rx(); out[1] = last.ry(); out[2] = last.rz(); out[3] = last.bend();
+        return true;
+    }
+
+    private static void updatePose(Actor a, double t) {
+        a.pose.clear();
+        a.pose.suppressBase = current.idleOff.contains(a.id) && !a.moving; // stand desactivado: solo cuenta la pose
+        List<BoneKey> keys = current.poses.get(a.id);
+        if (keys == null || keys.isEmpty()) return;
+        float[] v = new float[4];
+        for (String bone : POSE_BONES) {
+            if (evalBone(keys, bone, t, v)) {
+                a.pose.set(bone, (float) Math.toRadians(v[0]), (float) Math.toRadians(v[1]),
+                        (float) Math.toRadians(v[2]), (float) Math.toRadians(v[3]));
+            }
+        }
+    }
+
+    /** Pose (en grados, [x, y, z]) de un hueso del actor en el instante t. */
+    public static float[] poseValueAt(String actorId, String bone, double t) {
+        float[] out = new float[4];
+        if (current == null) return out;
+        List<BoneKey> keys = current.poses.get(actorId);
+        if (keys != null) evalBone(keys, bone, t, out);
+        return out;
+    }
+
+    public static List<Double> poseKeyTimes(String actorId) {
+        List<Double> times = new ArrayList<>();
+        if (current != null && current.poses.containsKey(actorId)) for (BoneKey k : current.poses.get(actorId)) times.add(k.t());
+        return times;
+    }
+
+    /** Suma deltaDeg al eje (0 = X, 1 = Y, 2 = Z, 3 = doblez de codo o rodilla) de la pose del hueso en el instante t, creando la clave si hace falta. */
+    public static void nudgePose(String actorId, String bone, double t, int axis, float deltaDeg) {
+        if (current == null) return;
+        float[] v = poseValueAt(actorId, bone, t);
+        v[axis] += deltaDeg;
+        List<BoneKey> keys = current.poses.computeIfAbsent(actorId, k -> new ArrayList<>());
+        boolean replaced = false;
+        for (int i = 0; i < keys.size(); i++) {
+            BoneKey k = keys.get(i);
+            if (k.bone().equals(bone) && Math.abs(k.t() - t) < 0.05) {
+                keys.set(i, new BoneKey(k.t(), bone, v[0], v[1], v[2], v[3]));
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) keys.add(new BoneKey(round2(t), bone, v[0], v[1], v[2], v[3]));
+        keys.sort(Comparator.comparingDouble(BoneKey::t));
+    }
+
+    public static void deletePoseKey(String actorId, String bone, double t) {
+        if (current == null) return;
+        List<BoneKey> keys = current.poses.get(actorId);
+        if (keys == null) return;
+        int best = -1;
+        double bestDistance = 0.25;
+        for (int i = 0; i < keys.size(); i++) {
+            BoneKey k = keys.get(i);
+            if (!k.bone().equals(bone)) continue;
+            double d = Math.abs(k.t() - t);
+            if (d <= bestDistance) { bestDistance = d; best = i; }
+        }
+        if (best >= 0) keys.remove(best);
+    }
+
+    public static void clearActorPose(String actorId) {
+        if (current != null) current.poses.remove(actorId);
+    }
+
+    // ------------------------------------------------------------ animaciones (eventos) de los actores
+    /** Nombres de las animaciones de Blockbench que hay en el mod (sin las de movimiento: stand, walk, run, shift). */
+    public static List<String> availableAnimations() {
+        Set<String> names = new TreeSet<>();
+        try {
+            var resources = Minecraft.getInstance().getResourceManager();
+            for (String folder : new String[]{"player_animations", "animations"}) {
+                Map<Identifier, Resource> found = resources.listResources(folder,
+                        id -> id.getNamespace().equals("enzoland-5-mod") && id.getPath().endsWith(".json"));
+                for (Resource resource : found.values()) {
+                    try (Reader reader = resource.openAsReader()) {
+                        JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
+                        if (root.has("animations")) names.addAll(root.getAsJsonObject("animations").keySet());
+                    } catch (Exception ignored) {}
+                }
+            }
+        } catch (Exception ignored) {}
+        names.removeIf(n -> n.startsWith("walk") || n.startsWith("run") || n.startsWith("shift") || n.equals("stand"));
+        return new ArrayList<>(names);
+    }
+
+    public static List<Double> actorEventTimes(String actorId) {
+        List<Double> times = new ArrayList<>();
+        if (current != null) for (Event ev : current.events) if (actorId.equals(ev.actor())) times.add(ev.t());
+        return times;
+    }
+
+    /** Agrega un evento: el actor reproduce la animacion en el instante t. */
+    public static void addEvent(String actorId, double t, String anim) {
+        if (current == null) return;
+        current.events.add(new Event(round2(t), actorId, anim));
+        current.events.sort(Comparator.comparingDouble(Event::t));
+        seek(elapsed()); // los indices de eventos cambiaron: se recalcula cuales ya se dispararon
+    }
+
+    public static void deleteEventNear(String actorId, double t) {
+        if (current == null) return;
+        int best = -1;
+        double bestDistance = 0.25;
+        for (int i = 0; i < current.events.size(); i++) {
+            Event ev = current.events.get(i);
+            if (!actorId.equals(ev.actor())) continue;
+            double d = Math.abs(ev.t() - t);
+            if (d <= bestDistance) { bestDistance = d; best = i; }
+        }
+        if (best >= 0) current.events.remove(best);
+        seek(elapsed());
+    }
+
+    /** Dispara la animacion ahora mismo en el actor, para ver como queda. */
+    public static void previewAnimation(String actorId, String anim) {
+        for (Actor a : actors) {
+            if (a.id.equals(actorId)) Enzoland5MODClient.triggerActionAnimation(a.entity.getUUID(), anim, false, 1.0f);
+        }
+    }
+
+    // ------------------------------------------------------------ edicion de actores
+    public record ActorInfo(String id, String type, int slot, String skin, String model, String mainHand, int keyCount, boolean idle, float scale) {}
+
+    private static final String[] HANDS = {null, "minecraft:iron_sword", "minecraft:iron_axe", "minecraft:bow",
+            "minecraft:shield", "minecraft:torch"};
+
+    private static ActorDef defOf(String id) {
+        ActorDef d = current.defs.get(id);
+        return d != null ? d : new ActorDef(null, null, null, null, null, 0);
+    }
+
+    public static List<String> actorIds() {
+        if (current == null) return List.of();
+        for (String id : current.defs.keySet()) current.tracks.putIfAbsent(id, new ArrayList<>());
+        return new ArrayList<>(current.tracks.keySet());
+    }
+
+    public static ActorInfo actorInfo(String id) {
+        if (current == null || !current.tracks.containsKey(id)) return null;
+        ActorDef d = defOf(id);
+        return new ActorInfo(id, d.type() == null ? "npc" : d.type(), d.slot(), d.skin(),
+                d.model() == null ? "slim" : d.model(), d.mainHand(), current.tracks.get(id).size(),
+                !current.idleOff.contains(id), current.scales.getOrDefault(id, 1.0f));
+    }
+
+    public static List<Double> actorKeyTimes(String id) {
+        List<Double> times = new ArrayList<>();
+        if (current != null && current.tracks.containsKey(id)) for (PosKey k : current.tracks.get(id)) times.add(k.t());
+        return times;
+    }
+
+    /** Nombres de las skins que hay en el mod: assets/enzoland-5-mod/textures/npc/*.png */
+    public static List<String> availableSkins() {
+        List<String> names = new ArrayList<>();
+        try {
+            Map<Identifier, Resource> found = Minecraft.getInstance().getResourceManager()
+                    .listResources("textures/npc", id -> id.getPath().endsWith(".png"));
+            for (Identifier id : found.keySet()) {
+                if (!id.getNamespace().equals("enzoland-5-mod")) continue;
+                String path = id.getPath(); // textures/npc/herrero.png
+                names.add(path.substring("textures/npc/".length(), path.length() - 4));
+            }
+        } catch (Exception ignored) {}
+        Collections.sort(names);
+        return names;
+    }
+
+    private static void removeActorEntity(String id) {
+        Iterator<Actor> it = actors.iterator();
+        while (it.hasNext()) {
+            Actor a = it.next();
+            if (a.id.equals(id)) {
+                a.entity.discard();
+                it.remove();
+            }
+        }
+    }
+
+    /** Crea (o vuelve a crear) la entidad de un actor segun su definicion y su recorrido, ubicada en el instante actual. */
+    private static void spawnActorEntity(String id) {
+        Minecraft mc = Minecraft.getInstance();
+        ClientLevel level = mc.level;
+        if (level == null || current == null) return;
+        removeActorEntity(id);
+
+        List<PosKey> keys = current.tracks.get(id);
+        if (keys == null || keys.isEmpty()) return; // todavia sin posicion: no hay nada que dibujar
+
+        ActorDef def = current.defs.get(id);
+        UUID playerUuid = null;
+        if (def != null && "player".equals(def.type())) {
+            int index = def.slot() - 1;
+            if (index < 0 || index >= currentGroup.size()) {
+                say("Actor '" + id + "': no hay jugador para el puesto " + def.slot() + " (hay " + currentGroup.size() + ").");
+                return;
+            }
+            playerUuid = currentGroup.get(index);
+        }
+
+        Mannequin m = EntityType.MANNEQUIN.create(level, EntitySpawnReason.COMMAND);
+        if (m == null) return;
+        m.setId(nextFakeId--);
+
+        Actor actor = new Actor(id, m, keys);
+        double t = elapsed();
+        Vec3 pos = evalPos(keys, t);
+        Double keyYaw = evalYaw(keys, t);
+        actor.lastPos = pos;
+        actor.yaw = keyYaw != null ? keyYaw.floatValue() : yawFacingNextKey(keys);
+        m.setPos(pos.x, pos.y, pos.z);
+        applyYaw(actor);
+
+        if (def != null) {
+            giveItem(m, EquipmentSlot.MAINHAND, def.mainHand());
+            giveItem(m, EquipmentSlot.OFFHAND, def.offHand());
+            if (playerUuid != null) applyPlayerSkin(m, playerUuid);
+            else applySkin(m, def);
+        }
+        applyScale(m, id);
+        level.addEntity(m);
+        actors.add(actor);
+    }
+
+    private static void setDef(String id, ActorDef d) {
+        current.defs.put(id, d);
+        spawnActorEntity(id); // se vuelve a crear para que tome la skin, el modelo o el item nuevo
+    }
+
+    /** type: "npc" (skin del mod) o "player" (skin de un jugador real). Devuelve el id del actor nuevo. */
+    public static String addActor(String type) {
+        if (current == null) return null;
+        boolean player = "player".equals(type);
+        String prefix = player ? "jugador" : "actor";
+        int n = 1;
+        String id;
+        do {
+            id = prefix + n++;
+        } while (current.tracks.containsKey(id) || current.defs.containsKey(id));
+
+        int slot = 0;
+        if (player) {
+            for (ActorDef d : current.defs.values()) if ("player".equals(d.type())) slot++;
+            slot = Math.min(10, slot + 1);
+        }
+        current.defs.put(id, new ActorDef(null, null, null, null, player ? "player" : null, slot));
+        current.tracks.put(id, new ArrayList<>());
+        return id;
+    }
+
+    public static void deleteActor(String id) {
+        if (current == null) return;
+        removeActorEntity(id);
+        current.defs.remove(id);
+        current.tracks.remove(id);
+        current.poses.remove(id);
+        current.idleOff.remove(id);
+        current.scales.remove(id);
+        current.eyesOn.remove(id);
+        current.blinkOff.remove(id);
+        current.eyeKeys.remove(id);
+    }
+
+    /** Marca la posicion del actor en el instante t (si ya habia una clave ahi, la mueve). */
+    public static void addActorKey(String id, double t, Vec3 pos) {
+        if (current == null) return;
+        List<PosKey> keys = current.tracks.get(id);
+        if (keys == null) return;
+        boolean replaced = false;
+        for (int i = 0; i < keys.size(); i++) {
+            if (Math.abs(keys.get(i).t() - t) < 0.05) {
+                keys.set(i, new PosKey(keys.get(i).t(), pos, keys.get(i).yaw()));
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) keys.add(new PosKey(round2(t), pos, null));
+        keys.sort(Comparator.comparingDouble(PosKey::t));
+
+        boolean hasEntity = false;
+        for (Actor a : actors) if (a.id.equals(id)) hasEntity = true;
+        if (!hasEntity) spawnActorEntity(id);
+        else seek(elapsed());
+    }
+
+    public static void deleteActorKeyNear(String id, double t) {
+        if (current == null) return;
+        List<PosKey> keys = current.tracks.get(id);
+        if (keys == null || keys.isEmpty()) return;
+        int best = -1;
+        double bestDistance = 0.25;
+        for (int i = 0; i < keys.size(); i++) {
+            double d = Math.abs(keys.get(i).t() - t);
+            if (d <= bestDistance) { bestDistance = d; best = i; }
+        }
+        if (best < 0) return;
+        keys.remove(best);
+        if (keys.isEmpty()) removeActorEntity(id);
+        else seek(elapsed());
+    }
+
+    /** Gira al actor, en el instante t, para que mire hacia un punto (crea una clave ahi si no la habia). */
+    public static void faceActorTowards(String id, double t, Vec3 target) {
+        if (current == null) return;
+        List<PosKey> keys = current.tracks.get(id);
+        if (keys == null || keys.isEmpty()) return;
+        int index = -1;
+        for (int i = 0; i < keys.size(); i++) if (Math.abs(keys.get(i).t() - t) < 0.05) index = i;
+        if (index < 0) {
+            keys.add(new PosKey(round2(t), evalPos(keys, t), null));
+            keys.sort(Comparator.comparingDouble(PosKey::t));
+            for (int i = 0; i < keys.size(); i++) if (Math.abs(keys.get(i).t() - t) < 0.05) index = i;
+        }
+        PosKey k = keys.get(index);
+        double yaw = Math.toDegrees(Math.atan2(-(target.x - k.pos().x), target.z - k.pos().z));
+        keys.set(index, new PosKey(k.t(), k.pos(), yaw));
+        seek(elapsed());
+    }
+
+    private static void applyScale(Mannequin m, String id) {
+        AttributeInstance attribute = m.getAttribute(Attributes.SCALE);
+        if (attribute != null) attribute.setBaseValue(current.scales.getOrDefault(id, 1.0f));
+    }
+
+    /** Cambia la escala del actor (por ejemplo 0.5 para un bebe). */
+    public static void adjustActorScale(String id, float delta) {
+        if (current == null) return;
+        float next = Math.max(0.2f, Math.min(3.0f, Math.round((current.scales.getOrDefault(id, 1.0f) + delta) * 100f) / 100f));
+        if (Math.abs(next - 1.0f) < 0.001f) current.scales.remove(id);
+        else current.scales.put(id, next);
+        for (Actor a : actors) if (a.id.equals(id)) applyScale(a.entity, id);
+    }
+
+    /** Activa o desactiva la animacion stand del actor (cuando esta quieto). */
+    public static void toggleActorIdle(String id) {
+        if (current == null) return;
+        if (!current.idleOff.remove(id)) current.idleOff.add(id);
+    }
+
+    public static void toggleActorType(String id) {
+        if (current == null) return;
+        ActorDef d = defOf(id);
+        boolean toPlayer = !"player".equals(d.type());
+        setDef(id, new ActorDef(d.mainHand(), d.offHand(), toPlayer ? null : d.skin(), d.model(),
+                toPlayer ? "player" : null, toPlayer ? Math.max(1, d.slot()) : 0));
+    }
+
+    public static void cycleActorSlot(String id) {
+        if (current == null) return;
+        ActorDef d = defOf(id);
+        setDef(id, new ActorDef(d.mainHand(), d.offHand(), d.skin(), d.model(), d.type(), d.slot() % 10 + 1));
+    }
+
+    public static void cycleActorSkin(String id) {
+        if (current == null) return;
+        ActorDef d = defOf(id);
+        List<String> options = new ArrayList<>();
+        options.add(null); // null = skin por defecto
+        options.addAll(availableSkins());
+        String now = d.skin() == null ? null : d.skin().replace("enzoland-5-mod:npc/", "");
+        int next = 0;
+        for (int i = 0; i < options.size(); i++) if (Objects.equals(options.get(i), now)) next = (i + 1) % options.size();
+        setDef(id, new ActorDef(d.mainHand(), d.offHand(), options.get(next), d.model(), d.type(), d.slot()));
+    }
+
+    public static void cycleActorModel(String id) {
+        if (current == null) return;
+        ActorDef d = defOf(id);
+        setDef(id, new ActorDef(d.mainHand(), d.offHand(), d.skin(), "wide".equals(d.model()) ? "slim" : "wide", d.type(), d.slot()));
+    }
+
+    public static void cycleActorHand(String id) {
+        if (current == null) return;
+        ActorDef d = defOf(id);
+        int next = 0;
+        for (int i = 0; i < HANDS.length; i++) if (Objects.equals(HANDS[i], d.mainHand())) next = (i + 1) % HANDS.length;
+        setDef(id, new ActorDef(HANDS[next], d.offHand(), d.skin(), d.model(), d.type(), d.slot()));
+    }
+
+    // ------------------------------------------------------------ edicion de claves de camara
+    public record KeyInfo(double t, float shake, Double fov, boolean cut, String ease, float fade) {}
+
+    private static final String[] EASES = {"linear", "smooth", "in", "out"};
+
+    private static double round2(double v) { return Math.round(v * 100.0) / 100.0; }
+
+    public static int cameraKeyCount() { return current == null ? 0 : current.camera.size(); }
+
+    public static KeyInfo cameraKeyInfo(int i) {
+        if (current == null || i < 0 || i >= current.camera.size()) return null;
+        CamKey k = current.camera.get(i);
+        return new KeyInfo(k.t(), k.shake(), k.fov(), k.cut(), k.ease(), k.fade());
+    }
+
+    private static int replaceKey(int i, CamKey nk) {
+        current.camera.set(i, nk);
+        current.camera.sort(Comparator.comparingDouble(CamKey::t));
+        return current.camera.indexOf(nk);
+    }
+
+    /** Agrega una clave de camara en el instante t con lo que se esta viendo (camara libre o la camara de la escena). */
+    public static int addCameraKey(double t) {
+        if (current == null) return -1;
+        Cam view = freeCam ? new Cam(freePos, freeYaw, freePitch, null, 0f, 0f) : evalCameraSafe();
+
+        CamKey prev = null; // la clave anterior le pasa sus ajustes (shake, FOV, suavizado)
+        for (CamKey k : current.camera) if (k.t() <= t) prev = k;
+        float shake = prev != null ? prev.shake() : 0f;
+        Double fov = prev != null ? prev.fov() : null;
+        String ease = prev != null ? prev.ease() : "smooth";
+        CamKey nk = new CamKey(round2(t), view.pos(), view.yaw(), view.pitch(), fov, shake, false, ease, 0f);
+
+        for (int i = 0; i < current.camera.size(); i++) {
+            if (Math.abs(current.camera.get(i).t() - t) < 0.05) return replaceKey(i, nk); // ya habia una ahi: se reemplaza
+        }
+        current.camera.add(nk);
+        current.camera.sort(Comparator.comparingDouble(CamKey::t));
+        return current.camera.indexOf(nk);
+    }
+
+    /** field: "t", "shake", "fov" o "fade". Devuelve el indice nuevo de la clave (puede cambiar al reordenarse). */
+    public static int adjustKey(int i, String field, double delta) {
+        if (current == null || i < 0 || i >= current.camera.size()) return i;
+        CamKey k = current.camera.get(i);
+        CamKey nk = switch (field) {
+            case "t" -> new CamKey(round2(Math.max(0.0, Math.min(current.duration, k.t() + delta))),
+                    k.pos(), k.yaw(), k.pitch(), k.fov(), k.shake(), k.cut(), k.ease(), k.fade());
+            case "shake" -> new CamKey(k.t(), k.pos(), k.yaw(), k.pitch(), k.fov(),
+                    (float) Math.max(0.0, round2(k.shake() + delta)), k.cut(), k.ease(), k.fade());
+            case "fov" -> {
+                double base = k.fov() == null ? 70.0 : k.fov();
+                yield new CamKey(k.t(), k.pos(), k.yaw(), k.pitch(), Math.max(10.0, Math.min(110.0, base + delta)),
+                        k.shake(), k.cut(), k.ease(), k.fade());
+            }
+            case "fade" -> new CamKey(k.t(), k.pos(), k.yaw(), k.pitch(), k.fov(), k.shake(), k.cut(), k.ease(),
+                    (float) Math.max(0.0, Math.min(1.0, round2(k.fade() + delta))));
+            default -> k;
+        };
+        return replaceKey(i, nk);
+    }
+
+    public static int toggleKeyCut(int i) {
+        if (current == null || i < 0 || i >= current.camera.size()) return i;
+        CamKey k = current.camera.get(i);
+        return replaceKey(i, new CamKey(k.t(), k.pos(), k.yaw(), k.pitch(), k.fov(), k.shake(), !k.cut(), k.ease(), k.fade()));
+    }
+
+    public static int cycleKeyEase(int i) {
+        if (current == null || i < 0 || i >= current.camera.size()) return i;
+        CamKey k = current.camera.get(i);
+        int next = 0;
+        for (int n = 0; n < EASES.length; n++) if (EASES[n].equals(k.ease())) next = (n + 1) % EASES.length;
+        return replaceKey(i, new CamKey(k.t(), k.pos(), k.yaw(), k.pitch(), k.fov(), k.shake(), k.cut(), EASES[next], k.fade()));
+    }
+
+    public static int setKeyFovAuto(int i) {
+        if (current == null || i < 0 || i >= current.camera.size()) return i;
+        CamKey k = current.camera.get(i);
+        return replaceKey(i, new CamKey(k.t(), k.pos(), k.yaw(), k.pitch(), null, k.shake(), k.cut(), k.ease(), k.fade()));
+    }
+
+    /** Copia a la clave la posicion y rotacion de la camara libre (solo tiene efecto en la vista de camara libre). */
+    public static int setKeyPoseFromView(int i) {
+        if (current == null || !freeCam || i < 0 || i >= current.camera.size()) return i;
+        CamKey k = current.camera.get(i);
+        return replaceKey(i, new CamKey(k.t(), freePos, freeYaw, freePitch, k.fov(), k.shake(), k.cut(), k.ease(), k.fade()));
+    }
+
+    public static void deleteCameraKey(int i) {
+        if (current != null && i >= 0 && i < current.camera.size()) current.camera.remove(i);
+    }
+
+    public static void adjustDuration(double delta) {
+        if (current != null) current.duration = Math.max(1.0, round2(current.duration + delta));
+    }
+
+    public static boolean barsEnabled() { return current != null && current.bars; }
+
+    public static void toggleBars() { if (current != null) current.bars = !current.bars; }
+
+    public static String currentId() { return current == null ? "" : current.id; }
+
+    // ------------------------------------------------------------ guardado
+    private static Vec3 toLocal(Vec3 world, Anchor a) {
+        if (a == null) return world;
+        Vec3 d = world.subtract(a.origin);
+        return new Vec3(d.dot(a.right), d.y, d.dot(a.forward));
+    }
+
+    private static double yawToLocal(double yaw, Anchor a) { return a == null ? yaw : yaw - a.baseYaw; }
+
+    private static JsonArray arr(double... values) {
+        JsonArray a = new JsonArray();
+        for (double v : values) a.add(round2(v));
+        return a;
+    }
+
+    private static String serialize(Cinematic c) {
+        JsonObject root = new JsonObject();
+        root.addProperty("duration", round2(c.duration));
+        if (!"world".equals(c.anchorKind)) root.addProperty("anchor", c.anchorKind);
+        if ("origin".equals(c.anchorKind) && c.anchor != null) {
+            root.add("origin", arr(c.anchor.origin.x, c.anchor.origin.y, c.anchor.origin.z));
+            root.addProperty("origin_yaw", round2(c.anchor.baseYaw));
+        }
+        root.addProperty("bars", c.bars);
+
+        JsonObject actorsObj = new JsonObject();
+        for (Map.Entry<String, ActorDef> e : c.defs.entrySet()) {
+            ActorDef d = e.getValue();
+            JsonObject o = new JsonObject();
+            if (d.type() != null) o.addProperty("type", d.type());
+            if ("player".equals(d.type())) o.addProperty("slot", d.slot());
+            if (d.skin() != null) o.addProperty("skin", d.skin());
+            if (d.model() != null) o.addProperty("model", d.model());
+            if (d.mainHand() != null) o.addProperty("main_hand", d.mainHand());
+            if (d.offHand() != null) o.addProperty("off_hand", d.offHand());
+            if (c.idleOff.contains(e.getKey())) o.addProperty("idle", false);
+            if (c.scales.containsKey(e.getKey())) o.addProperty("scale", c.scales.get(e.getKey()));
+            if (c.eyesOn.contains(e.getKey())) o.addProperty("eyes", true);
+            if (c.blinkOff.contains(e.getKey())) o.addProperty("blink", false);
+            actorsObj.add(e.getKey(), o);
+        }
+        Set<String> extras = new HashSet<>(c.idleOff);
+        extras.addAll(c.scales.keySet());
+        extras.addAll(c.eyesOn);
+        extras.addAll(c.blinkOff);
+        for (String id : extras) {
+            if (c.defs.containsKey(id)) continue;
+            JsonObject o = new JsonObject();
+            if (c.idleOff.contains(id)) o.addProperty("idle", false);
+            if (c.scales.containsKey(id)) o.addProperty("scale", c.scales.get(id));
+            if (c.eyesOn.contains(id)) o.addProperty("eyes", true);
+            if (c.blinkOff.contains(id)) o.addProperty("blink", false);
+            actorsObj.add(id, o);
+        }
+        root.add("actors", actorsObj);
+
+        JsonObject tracksObj = new JsonObject();
+        for (Map.Entry<String, List<PosKey>> e : c.tracks.entrySet()) {
+            JsonArray keys = new JsonArray();
+            for (PosKey k : e.getValue()) {
+                JsonObject o = new JsonObject();
+                o.addProperty("t", round2(k.t()));
+                Vec3 p = toLocal(k.pos(), c.anchor);
+                o.add("pos", arr(p.x, p.y, p.z));
+                if (k.yaw() != null) o.addProperty("yaw", round2(yawToLocal(k.yaw(), c.anchor)));
+                keys.add(o);
+            }
+            tracksObj.add(e.getKey(), keys);
+        }
+        root.add("tracks", tracksObj);
+
+        JsonArray cam = new JsonArray();
+        for (CamKey k : c.camera) {
+            JsonObject o = new JsonObject();
+            o.addProperty("t", round2(k.t()));
+            Vec3 p = toLocal(k.pos(), c.anchor);
+            o.add("pos", arr(p.x, p.y, p.z));
+            o.add("rot", arr(yawToLocal(k.yaw(), c.anchor), k.pitch()));
+            if (k.fov() != null) o.addProperty("fov", round2(k.fov()));
+            o.addProperty("shake", round2(k.shake()));
+            if (k.cut()) o.addProperty("cut", true);
+            o.addProperty("ease", k.ease());
+            if (k.fade() != 0f) o.addProperty("fade", round2(k.fade()));
+            cam.add(o);
+        }
+        root.add("camera", cam);
+
+        JsonArray subs = new JsonArray();
+        for (Subtitle sub : c.subtitles) {
+            JsonObject o = new JsonObject();
+            o.addProperty("t", round2(sub.t()));
+            o.addProperty("speaker", sub.speaker());
+            o.addProperty("text", sub.text());
+            o.addProperty("duration", round2(sub.duration()));
+            subs.add(o);
+        }
+        root.add("subtitles", subs);
+
+        JsonArray audioArr = new JsonArray();
+        for (AudioCue cue : c.audio) {
+            JsonObject o = new JsonObject();
+            o.addProperty("t", round2(cue.t()));
+            o.addProperty("sound", cue.sound());
+            o.addProperty("volume", round2(cue.volume()));
+            audioArr.add(o);
+        }
+        root.add("audio", audioArr);
+
+        JsonObject eyeObj = new JsonObject();
+        for (Map.Entry<String, List<EyeKey>> e : c.eyeKeys.entrySet()) {
+            if (e.getValue().isEmpty()) continue;
+            JsonArray list = new JsonArray();
+            for (EyeKey k : e.getValue()) {
+                JsonObject o = new JsonObject();
+                o.addProperty("t", round2(k.t()));
+                o.addProperty("look", k.look());
+                o.addProperty("lids", k.lids());
+                list.add(o);
+            }
+            eyeObj.add(e.getKey(), list);
+        }
+        root.add("eye_keys", eyeObj);
+
+        JsonArray evs = new JsonArray();
+        for (Event ev : c.events) {
+            JsonObject o = new JsonObject();
+            o.addProperty("t", round2(ev.t()));
+            if (ev.actor() != null) o.addProperty("actor", ev.actor());
+            if (ev.anim() != null) o.addProperty("anim", ev.anim());
+            evs.add(o);
+        }
+        root.add("events", evs);
+
+        JsonObject posesObj = new JsonObject();
+        for (Map.Entry<String, List<BoneKey>> e : c.poses.entrySet()) {
+            if (e.getValue().isEmpty()) continue;
+            JsonArray list = new JsonArray();
+            for (BoneKey k : e.getValue()) {
+                JsonObject o = new JsonObject();
+                o.addProperty("t", round2(k.t()));
+                o.addProperty("bone", k.bone());
+                o.add("rot", arr(k.rx(), k.ry(), k.rz()));
+                if (k.bend() != 0f) o.addProperty("bend", round2(k.bend()));
+                list.add(o);
+            }
+            posesObj.add(e.getKey(), list);
+        }
+        root.add("poses", posesObj);
+
+        return new GsonBuilder().setPrettyPrinting().create().toJson(root);
+    }
+
+    /** Guarda la cinematica abierta en <carpeta del juego>/enzoland5/cinematics/<id>.json. Devuelve null si salio bien, o el error. */
+    public static String save() {
+        if (current == null) return "no hay cinematica abierta";
+        try {
+            Files.createDirectories(folder());
+            Files.writeString(folder().resolve(current.id + ".json"), serialize(current));
+            return null;
+        } catch (Exception e) {
+            return e.toString();
+        }
+    }
+
+    /** Crea una cinematica vacia en el lugar donde estas parado (mirando hacia donde miras) y abre el editor. */
+    public static void createNew(String id) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null) return;
+        Path file = folder().resolve(id + ".json");
+        if (Files.exists(file)) {
+            say("Ya existe '" + id + "'. Usa /cine edit " + id);
+            return;
+        }
+        Vec3 p = mc.player.position();
+        float yaw = Math.round(Enzoland5CameraState.getCameraYaw() / 15.0) * 15f; // redondeado a 15 grados
+        String json = String.format(Locale.ROOT, """
+                {
+                  "duration": 10.0,
+                  "anchor": "origin",
+                  "origin": [%.2f, %.2f, %.2f],
+                  "origin_yaw": %.1f,
+                  "bars": false,
+                  "actors": {},
+                  "tracks": {},
+                  "camera": [
+                    { "t": 0.0, "pos": [0, 1.6, 0], "rot": [0, 5], "shake": 0, "ease": "smooth" }
+                  ],
+                  "subtitles": [],
+                  "events": []
+                }
+                """, p.x, p.y, p.z, yaw);
+        try {
+            Files.createDirectories(folder());
+            Files.writeString(file, json);
+        } catch (IOException e) {
+            say("No se pudo crear: " + e.getMessage());
+            return;
+        }
+        startEditor(id);
+    }
+
+    // --- datos para CinematicScreen (barras, fundido) ---
+    public static double timeSeconds() { return elapsed(); }
+    public static double duration() { return current != null ? current.duration : 0; }
+    public static boolean showBars() { return current == null || current.bars; }
+    public static float cameraFade() {
+        if (!active || current == null) return 0f;
+        return evalCameraSafe().fade();
+    }
+
+    public static Vec3 cameraPosition() { return freeCam ? freePos : evalCameraSafe().pos(); }
+
+    public static float cameraYaw() {
+        if (freeCam) return freeYaw;
+        Cam c = evalCameraSafe();
+        return c.yaw() + (float) (Enzoland5CameraState.getShakeYawOffset() * c.shake());
+    }
+
+    public static float cameraPitch() {
+        if (freeCam) return freePitch;
+        Cam c = evalCameraSafe();
+        return c.pitch() + (float) (Enzoland5CameraState.getShakePitchOffset() * c.shake());
+    }
+
+    /** FOV del plano actual, o null si el plano no define uno (todavia no se aplica: falta el mixin de FOV). */
+    public static Double cameraFov() { return freeCam ? null : evalCameraSafe().fov(); }
+}

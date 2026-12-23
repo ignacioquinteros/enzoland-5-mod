@@ -1,0 +1,4 @@
+TEXTURAS -> src/main/resources/assets/enzoland-5-mod/textures/gui/bestiary/
+  book.png  row_icon.png  row_divider.png  row_selected.png
+CODIGO   -> src/client/java/com/example/client/gui/
+  BestiaryScreen.java  BestiaryData.java

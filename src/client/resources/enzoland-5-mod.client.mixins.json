@@ -1,0 +1,22 @@
+{
+	"required": true,
+	"package": "com.example.client.mixin",
+	"compatibilityLevel": "JAVA_21",
+	"client": [
+		"ExampleClientMixin",
+		"MouseHandlerMixin",
+		"CameraMixin",
+		"CameraAccessor",
+		"ArmedEntityRenderStateMixin",
+		"EntityRenderDispatcherMixin",
+		"MannequinAccessor",
+		"GameRendererFovMixin",
+		"ClientMannequinAccessor"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	},
+	"overwrites": {
+		"requireAnnotations": true
+	}
+}
