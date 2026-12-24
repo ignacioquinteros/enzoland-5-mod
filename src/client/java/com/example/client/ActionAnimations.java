@@ -1,5 +1,8 @@
 package com.example.client;
 
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.minecraft.client.Minecraft;
+import net.minecraft.world.entity.player.Player;
 import com.zigythebird.playeranim.animation.PlayerAnimationController;
 import com.zigythebird.playeranim.animation.PlayerRawAnimationBuilder;
 import com.zigythebird.playeranim.api.PlayerAnimationFactory;
@@ -34,7 +37,39 @@ public final class ActionAnimations {
     /** Ultima animacion pedida a cada jugador, para saber cuando esconder el escudo. */
     private static final Map<UUID, String> current = new HashMap<>();
 
+    /** Tiempo que un golpe se queda en su ultima pose esperando el siguiente. */
+    static final long COMBO_WINDOW_MS = 700;
+
+    private record Hold(String name, long animationEnd, long expires) {}
+
+    private static final Map<UUID, Hold> holds = new HashMap<>();
+
     private ActionAnimations() {}
+
+    private static boolean isComboAttack(String name) {
+        return name.matches("attack_(sword|axe|spear|mace)_[123]");
+    }
+
+    /** Suelta la pose cuando se acaba la ventana del combo, o antes si el jugador se mueve. */
+    private static void releaseFinishedAttacks(Minecraft client) {
+        if (client.level == null) {
+            holds.clear();
+            return;
+        }
+        long now = System.currentTimeMillis();
+        holds.entrySet().removeIf(entry -> {
+            Hold hold = entry.getValue();
+            if (!hold.name().equals(current.get(entry.getKey()))) return true; // ya hay otra animacion
+            if (now < hold.animationEnd()) return false;
+            Player player = client.level.getPlayerByUUID(entry.getKey());
+            boolean moved = player == null || player.walkAnimation.speed() > 0.2f
+                    || !player.onGround() || player.isCrouching();
+            if (now < hold.expires() && !moved) return false;
+            ActionState state = actionStates.get(entry.getKey());
+            if (state != null) state.controller.stop();
+            return true;
+        });
+    }
 
     static boolean hidesShield(UUID uuid) {
         ActionState state = actionStates.get(uuid);
@@ -44,6 +79,8 @@ public final class ActionAnimations {
     }
 
     public static void register() {
+        ClientTickEvents.END_CLIENT_TICK.register(ActionAnimations::releaseFinishedAttacks);
+
         PlayerAnimationFactory.ANIMATION_DATA_FACTORY.registerFactory(
                 Enzoland5MODClient.ACTION_LAYER_ID,
                 10,
@@ -152,6 +189,14 @@ public final class ActionAnimations {
         }
 
         current.put(targetUuid, animationName);
+        if (!loop && isComboAttack(animationName)) {
+            long end = System.currentTimeMillis() + (long) (1000 / speed);
+            holds.put(targetUuid, new Hold(animationName, end, end + COMBO_WINDOW_MS));
+            actionState.controller.triggerAnimation(PlayerRawAnimationBuilder.begin()
+                    .then(Identifier.fromNamespaceAndPath("enzoland-5-mod", animationName), Animation.LoopType.HOLD_ON_LAST_FRAME)
+                    .build());
+            return;
+        }
         actionState.controller.triggerAnimation(
                 loop ? buildLoopActionAnimation(animationName) : buildActionAnimation(animationName));
     }

@@ -14,7 +14,8 @@
 		"ClientMannequinAccessor",
 		"ReyDispatcherMixin",
 		"SoundBufferLibraryMixin",
-		"MusicManagerMixin"
+		"MusicManagerMixin",
+		"NoVanillaAttackMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

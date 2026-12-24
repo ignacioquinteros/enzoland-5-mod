@@ -80,7 +80,16 @@ public final class CombatClient {
     private static int lastWeaponSlot = -1;
     private static boolean attackAnimationRunning = false;
     private static long attackAnimationEndTime = 0;
+    private static long attackAnimationStartTime = Long.MAX_VALUE;
     private static boolean wasAttackDownLastTick = false;
+    private static boolean attackQueued = false; // click hecho mientras el golpe anterior seguia en curso
+
+    /** true si con lo que tiene en la mano no hay que dejar pasar el golpe de Minecraft. */
+    public static boolean blocksVanillaAttack(Minecraft client) {
+        if (client.player == null || Enzoland5CameraState.isBuildMode()) return false;
+        String weapon = Weapons.type(client.player.getMainHandItem());
+        return weapon != null && speedsFor(weapon) != null;
+    }
     private CombatClient() {}
 
     public static void register() {
@@ -222,27 +231,43 @@ public final class CombatClient {
 
         // --- Combo de ataque (click izquierdo, no se puede agachado) ---
         int currentSlot = Minecraft.getInstance().player.getInventory().getSelectedSlot();
-        if (currentSlot != lastWeaponSlot) {
+        long now = System.currentTimeMillis();
+        // Cambiar de arma, esquivar o hacer parry corta el combo
+        boolean interrupted = lastDashTriggerTime >= attackAnimationStartTime
+                || lastParryTriggerTime >= attackAnimationStartTime;
+        if (currentSlot != lastWeaponSlot || interrupted) {
             comboStep = 1;
             attackAnimationRunning = false;
+            attackQueued = false;
+            attackAnimationStartTime = Long.MAX_VALUE;
+            attackAnimationEndTime = 0;
             lastWeaponSlot = currentSlot;
         }
 
-        if (attackAnimationRunning && System.currentTimeMillis() >= attackAnimationEndTime) {
+        if (attackAnimationRunning && now >= attackAnimationEndTime) {
             attackAnimationRunning = false;
             comboStep = comboStep >= 3 ? 1 : comboStep + 1;
+        }
+        // Se paso la ventana: el proximo golpe vuelve a ser el primero
+        if (!attackAnimationRunning && now > attackAnimationEndTime + ActionAnimations.COMBO_WINDOW_MS) {
+            comboStep = 1;
         }
 
         boolean isAttackDownNow = Minecraft.getInstance().options.keyAttack.isDown();
         if (isAttackDownNow && !wasAttackDownLastTick) {
+            attackQueued = true;
+        }
+        if (attackQueued && !attackAnimationRunning) {
+            attackQueued = false;
             String weapon = Weapons.type(Minecraft.getInstance().player.getMainHandItem());
-            if (weapon != null && speedsFor(weapon) != null && !shieldHeld && !attackAnimationRunning && isOnGround && !isCrouching && !inDialogue) {
+            if (weapon != null && speedsFor(weapon) != null && !shieldHeld && isOnGround && !isCrouching && !inDialogue) {
                 Map<String, Float> speedMap = speedsFor(weapon);
                 float speed = speedMap.get(String.valueOf(comboStep));
                 String animationName = "attack_" + weapon + "_" + comboStep;
 
                 attackAnimationRunning = true;
-                attackAnimationEndTime = System.currentTimeMillis() + (long) (1000 / speed);
+                attackAnimationStartTime = now;
+                attackAnimationEndTime = now + (long) (1000 / speed);
 
                 List<LivingEntity> hitTargets = findAttackTargets(ATTACK_RANGE);
                 String hitTargetUuids = hitTargets.isEmpty()
