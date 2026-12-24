@@ -22,6 +22,7 @@ import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.RandomSource;
 import net.minecraft.client.resources.sounds.AbstractSoundInstance;
+import net.minecraft.client.resources.sounds.TickableSoundInstance;
 import net.minecraft.client.resources.sounds.Sound;
 import net.minecraft.client.sounds.AudioStream;
 import net.minecraft.client.sounds.SoundBufferLibrary;
@@ -78,9 +79,9 @@ public final class CinematicPlayer {
     /**
      * Sonido de la escena: musica o efecto que arranca en el instante t.
      * fadeIn / fadeOut en segundos; length = cuanto suena (0 = hasta que termina solo; la musica con length 0 se apaga al final de la escena);
-     * reverb de 0 a 1.
+     * reverb de 0 a 1; offset = segundo del archivo desde el que empieza a sonar (para recortar el inicio o partir un audio en dos).
      */
-    private record AudioCue(double t, String sound, float volume, float fadeIn, float fadeOut, double length, float reverb) {}
+    private record AudioCue(double t, String sound, float volume, float fadeIn, float fadeOut, double length, float reverb, double offset) {}
     /** Estado de los ojos desde el instante t: look = hacia donde miran, lids = parpados. */
     private record EyeKey(double t, String look, String lids) {}
     private record Event(double t, String actor, String anim) {}
@@ -338,7 +339,8 @@ public final class CinematicPlayer {
                         o.has("fade_in") ? o.get("fade_in").getAsFloat() : 0f,
                         o.has("fade_out") ? o.get("fade_out").getAsFloat() : 0f,
                         o.has("length") ? o.get("length").getAsDouble() : 0.0,
-                        o.has("reverb") ? o.get("reverb").getAsFloat() : 0f));
+                        o.has("reverb") ? o.get("reverb").getAsFloat() : 0f,
+                        o.has("offset") ? o.get("offset").getAsDouble() : 0.0));
             }
             c.audio.sort(Comparator.comparingDouble(AudioCue::t));
         }
@@ -482,6 +484,9 @@ public final class CinematicPlayer {
             guiHidden = false;
         }
         stopSounds();
+        recording = false;
+        recSamples.clear();
+        recBackup = null;
         releaseEyeTextures();
         current = null;
         subtitleEnd = 0;
@@ -584,10 +589,12 @@ public final class CinematicPlayer {
         double t = elapsed();
         if (t >= current.duration) {
             if (!editing) { stop(); return; }
+            if (recording) stopRecording();
             paused = true; // en el editor la escena queda detenida en el final
             pausedAt = current.duration;
             t = current.duration;
         }
+        if (recording && !paused) sampleRecording(t);
 
         for (Actor a : actors) {
             Vec3 pos = evalPos(a.keys, t);
@@ -647,7 +654,7 @@ public final class CinematicPlayer {
             for (int i = 0; i < current.audio.size(); i++) {
                 AudioCue cue = current.audio.get(i);
                 if (cue.t() > t || !firedAudio.add(i)) continue;
-                playCue(cue, false);
+                playCue(cue, false, 0.0);
             }
         }
         updateSounds(t);
@@ -782,7 +789,11 @@ public final class CinematicPlayer {
             if (pausedAt >= current.duration - 0.01) seek(0);
             startMs = System.currentTimeMillis() - (long) (pausedAt * 1000);
             paused = false;
+            firedAudio.clear();
+            for (int i = 0; i < current.audio.size(); i++) if (current.audio.get(i).t() <= pausedAt) firedAudio.add(i);
+            resumeCuesAt(pausedAt);
         } else {
+            if (recording) stopRecording();
             pausedAt = elapsed();
             paused = true;
             stopSounds();
@@ -790,6 +801,7 @@ public final class CinematicPlayer {
     }
 
     public static void pausePlayback() {
+        if (recording) stopRecording();
         if (current != null && !paused) {
             pausedAt = elapsed();
             paused = true;
@@ -813,6 +825,7 @@ public final class CinematicPlayer {
         for (int i = 0; i < current.audio.size(); i++) {
             if (current.audio.get(i).t() <= t) firedAudio.add(i);
         }
+        if (!paused) resumeCuesAt(t);
         for (int i = 0; i < current.events.size(); i++) {
             if (current.events.get(i).t() <= t) firedEvents.add(i);
         }
@@ -879,7 +892,7 @@ public final class CinematicPlayer {
 
     // ------------------------------------------------------------ subtitulos y audio
     public record SubtitleInfo(double t, String speaker, String text, double duration) {}
-    public record AudioInfo(double t, String sound, float volume, float fadeIn, float fadeOut, double length, float reverb) {}
+    public record AudioInfo(double t, String sound, float volume, float fadeIn, float fadeOut, double length, float reverb, double offset) {}
 
     public static int subtitleCount() { return current == null ? 0 : current.subtitles.size(); }
 
@@ -889,11 +902,13 @@ public final class CinematicPlayer {
         return new SubtitleInfo(sub.t(), sub.speaker(), sub.text(), sub.duration());
     }
 
-    private static int replaceSubtitle(int i, Subtitle ns) {
+    private static int replaceSubtitle(int i, Subtitle ns) { return replaceSubtitle(i, ns, true); }
+
+    private static int replaceSubtitle(int i, Subtitle ns, boolean reseek) {
         current.subtitles.set(i, ns);
         current.subtitles.sort(Comparator.comparingDouble(Subtitle::t));
         int index = current.subtitles.indexOf(ns);
-        seek(elapsed()); // los indices cambiaron: se recalcula que subtitulo corresponde mostrar ahora
+        if (reseek) seek(elapsed()); // los indices cambiaron: se recalcula que subtitulo corresponde mostrar ahora
         return index;
     }
 
@@ -939,7 +954,7 @@ public final class CinematicPlayer {
     public static AudioInfo audioInfo(int i) {
         if (current == null || i < 0 || i >= current.audio.size()) return null;
         AudioCue cue = current.audio.get(i);
-        return new AudioInfo(cue.t(), cue.sound(), cue.volume(), cue.fadeIn(), cue.fadeOut(), cue.length(), cue.reverb());
+        return new AudioInfo(cue.t(), cue.sound(), cue.volume(), cue.fadeIn(), cue.fadeOut(), cue.length(), cue.reverb(), cue.offset());
     }
 
     public static List<Double> audioTimes() {
@@ -948,17 +963,19 @@ public final class CinematicPlayer {
         return times;
     }
 
-    private static int replaceAudio(int i, AudioCue nc) {
+    private static int replaceAudio(int i, AudioCue nc) { return replaceAudio(i, nc, true); }
+
+    private static int replaceAudio(int i, AudioCue nc, boolean reseek) {
         current.audio.set(i, nc);
         current.audio.sort(Comparator.comparingDouble(AudioCue::t));
         int index = current.audio.indexOf(nc);
-        seek(elapsed());
+        if (reseek) seek(elapsed());
         return index;
     }
 
     public static int addAudio(double t, String sound) {
         if (current == null) return -1;
-        AudioCue nc = new AudioCue(round2(t), sound, 1.0f, 0f, 0f, 0.0, 0f);
+        AudioCue nc = new AudioCue(round2(t), sound, 1.0f, 0f, 0f, 0.0, 0f, 0.0);
         current.audio.add(nc);
         current.audio.sort(Comparator.comparingDouble(AudioCue::t));
         int index = current.audio.indexOf(nc);
@@ -986,13 +1003,116 @@ public final class CinematicPlayer {
             case "reverb" -> reverb = (float) Math.max(0.0, Math.min(1.0, round2(a.reverb() + delta)));
             default -> { }
         }
-        return replaceAudio(i, new AudioCue(t, a.sound(), volume, fadeIn, fadeOut, length, reverb));
+        return replaceAudio(i, new AudioCue(t, a.sound(), volume, fadeIn, fadeOut, length, reverb, a.offset()));
     }
 
     public static void deleteAudio(int i) {
         if (current == null || i < 0 || i >= current.audio.size()) return;
         current.audio.remove(i);
         seek(elapsed());
+    }
+
+    /** Fija cuando empieza un audio, desde que segundo del archivo y cuanto dura (0 = hasta el final del archivo). */
+    public static int setAudioTiming(int i, double t, double offset, double length, boolean reseek) {
+        AudioInfo a = audioInfo(i);
+        if (a == null) return i;
+        return replaceAudio(i, new AudioCue(round2(Math.max(0.0, t)), a.sound(), a.volume(), a.fadeIn(), a.fadeOut(),
+                round2(Math.max(0.0, length)), a.reverb(), round2(Math.max(0.0, offset))), reseek);
+    }
+
+    public static int setSubtitleTiming(int i, double t, double duration, boolean reseek) {
+        SubtitleInfo sub = subtitleInfo(i);
+        if (sub == null) return i;
+        return replaceSubtitle(i, new Subtitle(round2(Math.max(0.0, t)), sub.speaker(), sub.text(), round2(Math.max(0.3, duration))), reseek);
+    }
+
+    /** Vuelve a calcular que tiene que estar sonando ahora (se usa al soltar un arrastre en el editor). */
+    public static void refreshPlayback() { if (current != null) seek(elapsed()); }
+
+    /** Parte un audio en dos en el instante "at". Devuelve el indice de la segunda parte, o -1 si el instante no cae dentro del audio. */
+    public static int splitAudio(int i, double at) {
+        AudioInfo a = audioInfo(i);
+        if (a == null) return -1;
+        double len = effectiveLength(current.audio.get(i));
+        double local = at - a.t();
+        if (local < 0.1 || local > len - 0.1) return -1;
+        AudioCue first = new AudioCue(a.t(), a.sound(), a.volume(), a.fadeIn(), 0f, round2(local), a.reverb(), a.offset());
+        double secondLength = a.length() > 0 ? round2(a.length() - local) : 0.0;
+        AudioCue second = new AudioCue(round2(at), a.sound(), a.volume(), 0f, a.fadeOut(), secondLength, a.reverb(), round2(a.offset() + local));
+        current.audio.set(i, first);
+        current.audio.add(second);
+        current.audio.sort(Comparator.comparingDouble(AudioCue::t));
+        int index = current.audio.indexOf(second);
+        seek(elapsed());
+        return index;
+    }
+
+    /** Cuanto dura el audio en la linea de tiempo (para dibujarlo): lo recortado, o hasta el final del archivo. */
+    public static double audioEffectiveLength(int i) {
+        if (current == null || i < 0 || i >= current.audio.size()) return 0;
+        return effectiveLength(current.audio.get(i));
+    }
+
+    private static double effectiveLength(AudioCue cue) {
+        if (cue.length() > 0) return cue.length();
+        double file = soundFileDuration(cue.sound());
+        if (file > 0) return Math.max(0.1, file - cue.offset());
+        if (current != null && cue.sound().contains(":music.")) return Math.max(0.1, current.duration - cue.t());
+        return 2.0; // largo desconocido: solo para dibujarlo
+    }
+
+    /** Duracion en segundos del archivo .ogg de un evento (-1 si no se pudo leer). */
+    public static double soundFileDuration(String eventId) {
+        Double cached = FILE_DURATION_CACHE.get(eventId);
+        if (cached != null) return cached;
+        double seconds = -1;
+        try {
+            String ns = eventId.contains(":") ? eventId.substring(0, eventId.indexOf(':')) : "minecraft";
+            String key = eventId.substring(eventId.indexOf(':') + 1);
+            var resources = Minecraft.getInstance().getResourceManager();
+            var json = resources.getResource(Identifier.fromNamespaceAndPath(ns, "sounds.json"));
+            String fileName = null;
+            if (json.isPresent()) {
+                try (Reader reader = json.get().openAsReader()) {
+                    JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
+                    JsonObject event = root.getAsJsonObject(key);
+                    if (event != null && event.has("sounds") && event.getAsJsonArray("sounds").size() > 0) {
+                        JsonElement first = event.getAsJsonArray("sounds").get(0);
+                        fileName = first.isJsonObject() ? first.getAsJsonObject().get("name").getAsString() : first.getAsString();
+                    }
+                }
+            }
+            if (fileName != null) {
+                Identifier file = fileName.contains(":") ? Identifier.parse(fileName) : Identifier.fromNamespaceAndPath(ns, fileName);
+                var ogg = resources.getResource(Identifier.fromNamespaceAndPath(file.getNamespace(), "sounds/" + file.getPath() + ".ogg"));
+                if (ogg.isPresent()) {
+                    byte[] data;
+                    try (java.io.InputStream in = ogg.get().open()) { data = in.readAllBytes(); }
+                    seconds = oggDuration(data);
+                }
+            }
+        } catch (Exception ignored) { }
+        FILE_DURATION_CACHE.put(eventId, seconds);
+        return seconds;
+    }
+
+    private static final Map<String, Double> FILE_DURATION_CACHE = new HashMap<>();
+
+    /** Duracion de un OGG Vorbis: la frecuencia sale de la cabecera y los samples totales de la ultima pagina. */
+    private static double oggDuration(byte[] d) {
+        if (d.length < 64 || d[0] != 'O' || d[1] != 'g' || d[2] != 'g' || d[3] != 'S') return -1;
+        int p = 27 + (d[26] & 255);
+        if (p + 16 > d.length || d[p] != 1) return -1;
+        int rate = (d[p + 12] & 255) | ((d[p + 13] & 255) << 8) | ((d[p + 14] & 255) << 16) | ((d[p + 15] & 255) << 24);
+        if (rate <= 0) return -1;
+        for (int i = d.length - 14; i >= 0; i--) {
+            if (d[i] == 'O' && d[i + 1] == 'g' && d[i + 2] == 'g' && d[i + 3] == 'S') {
+                long granule = 0;
+                for (int k = 7; k >= 0; k--) granule = (granule << 8) | (d[i + 6 + k] & 255);
+                if (granule > 0) return granule / (double) rate;
+            }
+        }
+        return -1;
     }
 
     /** Sonidos disponibles: los eventos "music.*", "fx.*" y "dialog.*" del sounds.json del mod. */
@@ -1018,7 +1138,7 @@ public final class CinematicPlayer {
     }
 
     public static void playSound(String id, float volume) {
-        playCue(new AudioCue(0, id, volume, 0f, 0f, 0.0, 0f), true);
+        playCue(new AudioCue(0, id, volume, 0f, 0f, 0.0, 0f, 0.0), true, 0.0);
     }
 
     public static void previewSound(String id, float volume) { playSound(id, volume); }
@@ -1028,7 +1148,7 @@ public final class CinematicPlayer {
         AudioInfo a = audioInfo(i);
         if (a == null) return;
         stopPreviews();
-        playCue(new AudioCue(a.t(), a.sound(), a.volume(), a.fadeIn(), a.fadeOut(), a.length(), a.reverb()), true);
+        playCue(new AudioCue(a.t(), a.sound(), a.volume(), a.fadeIn(), a.fadeOut(), a.length(), a.reverb(), a.offset()), true, 0.0);
     }
 
     /** True si el evento esta marcado con "stream": true en sounds.json (el reverb solo funciona con sonidos en streaming). */
@@ -1058,6 +1178,7 @@ public final class CinematicPlayer {
 
     private static final Map<String, Boolean> STREAMED_CACHE = new HashMap<>();
     private static float pendingStreamReverb = 0f;
+    private static double pendingStreamOffset = 0.0;
 
     /** Lo llama SoundBufferLibraryMixin: devuelve el reverb del sonido que se esta por reproducir (y lo apaga). */
     public static float consumeStreamReverb() {
@@ -1066,8 +1187,15 @@ public final class CinematicPlayer {
         return v;
     }
 
-    /** Lo llama SoundBufferLibraryMixin: envuelve el stream de audio con el reverb. */
-    public static AudioStream wrapReverb(AudioStream stream, float reverb) { return new ReverbStream(stream, reverb); }
+    /** Lo llama SoundBufferLibraryMixin: desde que segundo del archivo tiene que empezar el sonido que se esta por reproducir (y lo apaga). */
+    public static double consumeStreamOffset() {
+        double v = pendingStreamOffset;
+        pendingStreamOffset = 0.0;
+        return v;
+    }
+
+    /** Lo llama SoundBufferLibraryMixin: recorta el inicio del stream y le agrega el reverb. */
+    public static AudioStream wrapStream(AudioStream stream, float reverb, double offsetSeconds) { return new ReverbStream(stream, reverb, offsetSeconds); }
     private static final List<ActiveCue> activeCues = new ArrayList<>();
 
     private static final class ActiveCue {
@@ -1075,17 +1203,21 @@ public final class CinematicPlayer {
         final AudioCue cue;
         final boolean preview;
         final long startNanos = System.nanoTime();
+        final double startLocal;
 
-        ActiveCue(CueSound sound, AudioCue cue, boolean preview) {
+        ActiveCue(CueSound sound, AudioCue cue, boolean preview, double startLocal) {
             this.sound = sound;
             this.cue = cue;
             this.preview = preview;
+            this.startLocal = startLocal;
         }
     }
 
-    /** Cuanto dura el sonido (para el fade out), o -1 si no se sabe: los efectos terminan solos; la musica se apaga al final de la escena. */
+    /** Cuando termina el sonido (para calcular el fade out), o -1 si no se sabe: lo recortado, el final del archivo o, en la musica, el final de la escena. */
     private static double cueLength(AudioCue cue, boolean preview) {
         if (cue.length() > 0) return cue.length();
+        double file = soundFileDuration(cue.sound());
+        if (file > 0) return Math.max(0.0, file - cue.offset());
         if (!preview && current != null && cue.sound().contains(":music.")) return Math.max(0.0, current.duration - cue.t());
         return -1;
     }
@@ -1102,43 +1234,64 @@ public final class CinematicPlayer {
         return in * out;
     }
 
-    private static void playCue(AudioCue cue, boolean preview) {
+    /** Reproduce un audio. startLocal = segundos desde su inicio (para retomarlo a mitad al saltar en la linea de tiempo). */
+    private static void playCue(AudioCue cue, boolean preview, double startLocal) {
         Minecraft mc = Minecraft.getInstance();
         try {
             SoundEvent event = SoundEvent.createVariableRangeEvent(Identifier.parse(cue.sound()));
             boolean music = cue.sound().contains(":music.");
-            CueSound instance = new CueSound(event, music ? SoundSource.MUSIC : SoundSource.MASTER, cue.reverb());
-            instance.setVol(cue.volume() * cueGain(cue, 0, cueLength(cue, preview)));
-            // El mixin SoundBufferLibraryMixin lee este valor cuando el motor pide el stream de este sonido (en la misma llamada).
+            CueSound instance = new CueSound(event, music ? SoundSource.MUSIC : SoundSource.MASTER);
+            instance.setVol(cue.volume() * cueGain(cue, startLocal, cueLength(cue, preview)));
+            // El mixin SoundBufferLibraryMixin lee estos valores cuando el motor pide el stream de este sonido (en la misma llamada).
             pendingStreamReverb = cue.reverb();
+            pendingStreamOffset = cue.offset() + startLocal;
             try {
                 mc.getSoundManager().play(instance);
             } finally {
                 pendingStreamReverb = 0f;
+                pendingStreamOffset = 0.0;
             }
             activeSounds.add(instance);
-            activeCues.add(new ActiveCue(instance, cue, preview));
+            activeCues.add(new ActiveCue(instance, cue, preview, startLocal));
+            if (preview) {
+                Sound resolved = instance.getSound();
+                say("Audio: " + cue.sound() + " -> " + (resolved == null ? "sin resolver" : resolved.getPath())
+                        + " (vol " + String.format(java.util.Locale.ROOT, "%.2f", cue.volume()) + ")");
+            }
         } catch (Exception e) {
             say("No se pudo reproducir " + cue.sound() + ": " + e.getMessage());
         }
     }
 
-    /** Aplica los fades al volumen de los sonidos que estan sonando y corta los que llegaron al final de su duracion. */
+    /** Retoma los audios que ya deberian estar sonando en el instante t (al saltar o al reanudar con el cursor en medio de un audio). */
+    private static void resumeCuesAt(double t) {
+        if (current == null) return;
+        for (int i = 0; i < current.audio.size(); i++) {
+            AudioCue cue = current.audio.get(i);
+            if (cue.t() > t) continue;
+            double local = t - cue.t();
+            double len = cueLength(cue, false);
+            if (len > 0 ? local < len - 0.05 : local < 0.05) playCue(cue, false, local);
+        }
+    }
+
+    /** Aplica los fades al volumen de los sonidos que estan sonando y corta los que llegaron al final de su recorte. */
     private static void updateSounds(double t) {
         if (activeCues.isEmpty()) return;
         Minecraft mc = Minecraft.getInstance();
         Iterator<ActiveCue> it = activeCues.iterator();
         while (it.hasNext()) {
             ActiveCue a = it.next();
-            double local = a.preview ? (System.nanoTime() - a.startNanos) / 1e9 : t - a.cue.t();
-            double total = cueLength(a.cue, a.preview);
-            if (total > 0 && local >= total) {
+            double local = a.preview ? a.startLocal + (System.nanoTime() - a.startNanos) / 1e9 : t - a.cue.t();
+            double fadeEnd = cueLength(a.cue, a.preview);
+            if (a.cue.length() > 0 && local >= a.cue.length()) {
+                a.sound.stopNow();
                 mc.getSoundManager().stop(a.sound);
                 activeSounds.remove(a.sound);
                 it.remove();
                 continue;
             }
-            a.sound.setVol(a.cue.volume() * cueGain(a.cue, local, total));
+            a.sound.setVol(a.cue.volume() * cueGain(a.cue, local, fadeEnd));
         }
     }
 
@@ -1148,6 +1301,7 @@ public final class CinematicPlayer {
         while (it.hasNext()) {
             ActiveCue a = it.next();
             if (!a.preview) continue;
+            a.sound.stopNow();
             mc.getSoundManager().stop(a.sound);
             activeSounds.remove(a.sound);
             it.remove();
@@ -1161,18 +1315,32 @@ public final class CinematicPlayer {
         activeCues.clear();
     }
 
-    /** Sonido con volumen modificable en vivo (para los fades) y reverb opcional aplicado al stream. */
-    private static final class CueSound extends AbstractSoundInstance {
-        private final float reverb;
+    /**
+     * Sonido con volumen modificable en vivo (para los fades). Es "tickable": el motor de sonido solo vuelve a leer el volumen
+     * de las instancias que lo son.
+     */
+    private static final class CueSound extends AbstractSoundInstance implements TickableSoundInstance {
+        private boolean stopped = false;
 
-        CueSound(SoundEvent event, SoundSource source, float reverb) {
+        CueSound(SoundEvent event, SoundSource source) {
             super(event, source, RandomSource.create());
-            this.reverb = reverb;
             this.attenuation = SoundInstance.Attenuation.NONE;
             this.relative = true;
         }
 
         void setVol(float v) { this.volume = v; }
+
+        void stopNow() { this.stopped = true; }
+
+        /** Con fade in el sonido arranca en volumen 0: sin esto el motor de sonido lo descarta y nunca suena. */
+        @Override
+        public boolean canStartSilent() { return true; }
+
+        @Override
+        public boolean isStopped() { return stopped; }
+
+        @Override
+        public void tick() { }
     }
 
     /** Reverb (tipo Freeverb) aplicado al audio decodificado de un stream de 16 bits; al terminar el sonido deja sonar la cola. */
@@ -1185,8 +1353,10 @@ public final class CinematicPlayer {
         private final ReverbChannel left, right;
         private boolean sourceDone = false;
         private int tailFramesLeft;
+        private long skipBytesLeft;
+        private final boolean fx;
 
-        ReverbStream(AudioStream source, float reverb) {
+        ReverbStream(AudioStream source, float reverb, double offsetSeconds) {
             this.source = source;
             this.format = source.getFormat();
             this.channels = format.getChannels();
@@ -1199,6 +1369,9 @@ public final class CinematicPlayer {
             this.left = new ReverbChannel(rate, 0, feedback, 0.4f);
             this.right = new ReverbChannel(rate, 23, feedback, 0.4f);
             this.tailFramesLeft = (int) (rate * (0.8f + 3.2f * reverb));
+            this.fx = supported && reverb > 0.01f;
+            int frameBytes = Math.max(1, format.getSampleSizeInBits() / 8) * Math.max(1, channels);
+            this.skipBytesLeft = offsetSeconds > 0 ? (long) (offsetSeconds * rate) * frameBytes : 0;
         }
 
         @Override public AudioFormat getFormat() { return format; }
@@ -1215,7 +1388,16 @@ public final class CinematicPlayer {
 
         @Override
         public ByteBuffer read(int size) throws java.io.IOException {
-            if (!supported) return source.read(size);
+            while (skipBytesLeft > 0) { // recorte del inicio: se descarta el audio hasta el punto donde tiene que empezar
+                ByteBuffer skipped = source.read((int) Math.min(skipBytesLeft, 65536));
+                if (skipped == null || !skipped.hasRemaining()) {
+                    sourceDone = true;
+                    skipBytesLeft = 0;
+                    break;
+                }
+                skipBytesLeft -= skipped.remaining();
+            }
+            if (!fx) return source.read(size);
             ByteBuffer in = null;
             if (!sourceDone) {
                 in = source.read(size);
@@ -2372,6 +2554,236 @@ public final class CinematicPlayer {
         setDef(id, new ActorDef(HANDS[next], d.offHand(), d.skin(), d.model(), d.type(), d.slot()));
     }
 
+    // ------------------------------------------------------------ gizmo de huesos y claves de actor
+    // Pivotes de cada hueso en el modelo del jugador (en pixeles: x = hacia la izquierda del personaje, y = hacia arriba desde los pies).
+    private static double[] bonePivotPixels(String bone) {
+        return switch (bone) {
+            case "head" -> new double[]{0, 24};
+            case "torso" -> new double[]{0, 12};
+            case "right_arm" -> new double[]{-5, 22};
+            case "left_arm" -> new double[]{5, 22};
+            case "right_leg" -> new double[]{-2, 12};
+            case "left_leg" -> new double[]{2, 12};
+            default -> new double[]{0, 12};
+        };
+    }
+
+    /** Posicion en el mundo del pivote de un hueso del actor (aproximada: sin contar la pose del torso), o null si el actor no existe. */
+    public static Vec3 actorBonePivot(String actorId, String bone) {
+        if (current == null) return null;
+        for (Actor a : actors) {
+            if (!a.id.equals(actorId)) continue;
+            double scale = current.scales.getOrDefault(actorId, 1.0f);
+            double[] px = bonePivotPixels(bone);
+            double yaw = Math.toRadians(a.entity.getYRot());
+            Vec3 left = new Vec3(Math.cos(yaw), 0, Math.sin(yaw));
+            return a.entity.position().add(left.scale(px[0] / 16.0 * scale)).add(0, px[1] / 16.0 * scale, 0);
+        }
+        return null;
+    }
+
+    public static float actorYawDegrees(String actorId) {
+        for (Actor a : actors) if (a.id.equals(actorId)) return a.entity.getYRot();
+        return 0f;
+    }
+
+    public static float actorScale(String actorId) {
+        return current == null ? 1f : current.scales.getOrDefault(actorId, 1.0f);
+    }
+
+    /** Mueve en el tiempo las claves de una fila del actor (0 posicion, 1 pose, 2 animaciones, 3 ojos). Si ya hay una clave en el destino no se mueve. */
+    public static void moveActorKeys(String actorId, int row, double oldT, double newT) {
+        if (current == null) return;
+        newT = round2(Math.max(0.0, Math.min(current.duration, newT)));
+        final double eps = 0.011;
+        switch (row) {
+            case 0 -> {
+                List<PosKey> keys = current.tracks.get(actorId);
+                if (keys == null) return;
+                int idx = -1;
+                for (int i = 0; i < keys.size(); i++) if (Math.abs(keys.get(i).t() - oldT) < eps) idx = i;
+                if (idx < 0) return;
+                for (int i = 0; i < keys.size(); i++) if (i != idx && Math.abs(keys.get(i).t() - newT) < 0.005) return;
+                PosKey k = keys.get(idx);
+                keys.set(idx, new PosKey(newT, k.pos(), k.yaw()));
+                keys.sort(Comparator.comparingDouble(PosKey::t));
+            }
+            case 1 -> {
+                List<BoneKey> keys = current.poses.get(actorId);
+                if (keys == null) return;
+                List<Integer> moving = new ArrayList<>();
+                for (int i = 0; i < keys.size(); i++) if (Math.abs(keys.get(i).t() - oldT) < eps) moving.add(i);
+                if (moving.isEmpty()) return;
+                for (int i = 0; i < keys.size(); i++) {
+                    if (moving.contains(i)) continue;
+                    for (int m : moving) {
+                        if (keys.get(i).bone().equals(keys.get(m).bone()) && Math.abs(keys.get(i).t() - newT) < 0.005) return;
+                    }
+                }
+                for (int m : moving) {
+                    BoneKey k = keys.get(m);
+                    keys.set(m, new BoneKey(newT, k.bone(), k.rx(), k.ry(), k.rz(), k.bend()));
+                }
+                keys.sort(Comparator.comparingDouble(BoneKey::t));
+            }
+            case 2 -> {
+                int idx = -1;
+                for (int i = 0; i < current.events.size(); i++) {
+                    Event ev = current.events.get(i);
+                    if (actorId.equals(ev.actor()) && Math.abs(ev.t() - oldT) < eps) idx = i;
+                }
+                if (idx < 0) return;
+                Event ev = current.events.get(idx);
+                current.events.set(idx, new Event(newT, ev.actor(), ev.anim()));
+                current.events.sort(Comparator.comparingDouble(Event::t));
+            }
+            case 3 -> {
+                List<EyeKey> keys = current.eyeKeys.get(actorId);
+                if (keys == null) return;
+                int idx = -1;
+                for (int i = 0; i < keys.size(); i++) if (Math.abs(keys.get(i).t() - oldT) < eps) idx = i;
+                if (idx < 0) return;
+                for (int i = 0; i < keys.size(); i++) if (i != idx && Math.abs(keys.get(i).t() - newT) < 0.005) return;
+                EyeKey k = keys.get(idx);
+                keys.set(idx, new EyeKey(newT, k.look(), k.lids()));
+                keys.sort(Comparator.comparingDouble(EyeKey::t));
+            }
+            default -> { return; }
+        }
+        seek(elapsed());
+    }
+
+    /** Borra las claves de una fila del actor en el instante t (en la pose, las de todos los huesos). */
+    public static void deleteActorKeysAt(String actorId, int row, double t) {
+        if (current == null) return;
+        switch (row) {
+            case 0 -> deleteActorKeyNear(actorId, t);
+            case 1 -> {
+                List<BoneKey> keys = current.poses.get(actorId);
+                if (keys != null) keys.removeIf(k -> Math.abs(k.t() - t) < 0.011);
+            }
+            case 2 -> deleteEventNear(actorId, t);
+            case 3 -> deleteEyeKeyNear(actorId, t);
+            default -> { }
+        }
+    }
+
+    // ------------------------------------------------------------ grabar la trayectoria de la camara libre
+    private static boolean recording = false;
+    private static final List<double[]> recSamples = new ArrayList<>(); // t, x, y, z, yaw, pitch
+    private static List<CamKey> recBackup = null;
+    private static int lastRecordCount = 0;
+    private static double recLastYaw = Double.NaN;
+
+    public static boolean isRecording() { return recording; }
+    public static boolean canUndoRecording() { return recBackup != null; }
+    public static int lastRecordedKeys() { return lastRecordCount; }
+    public static double recordingSeconds() { return recSamples.isEmpty() ? 0 : recSamples.get(recSamples.size() - 1)[0] - recSamples.get(0)[0]; }
+
+    /** Empieza a reproducir la escena desde el cursor y a anotar cada movimiento de la camara libre. */
+    public static void startRecording() {
+        if (current == null) return;
+        setFreeCam(true);
+        recSamples.clear();
+        recLastYaw = Double.NaN;
+        recording = true;
+        if (paused) togglePause();
+    }
+
+    private static void sampleRecording(double t) {
+        double yaw = freeYaw;
+        if (!Double.isNaN(recLastYaw)) yaw = recLastYaw + (((freeYaw - recLastYaw) + 180.0) % 360.0 + 360.0) % 360.0 - 180.0; // yaw continuo, sin saltos de 360
+        recLastYaw = yaw;
+        recSamples.add(new double[]{t, freePos.x, freePos.y, freePos.z, yaw, freePitch});
+    }
+
+    /** Termina la grabacion: simplifica el recorrido, lo convierte en claves de camara y reemplaza las que habia en ese tramo. */
+    public static int stopRecording() {
+        if (!recording) return 0;
+        recording = false;
+        lastRecordCount = 0;
+        if (current == null || recSamples.size() < 2) {
+            recSamples.clear();
+            return 0;
+        }
+        double t0 = recSamples.get(0)[0], t1 = recSamples.get(recSamples.size() - 1)[0];
+        List<double[]> path = simplifyPath(recSamples);
+        recSamples.clear();
+
+        recBackup = new ArrayList<>(current.camera);
+        CamKey before = null;
+        for (CamKey k : recBackup) if (k.t() < t0 - 1e-6) before = k;
+        float shake = before != null ? before.shake() : 0f;
+        Double fov = before != null ? before.fov() : null;
+        current.camera.removeIf(k -> k.t() >= t0 - 1e-6 && k.t() <= t1 + 1e-6);
+        for (double[] sample : path) {
+            current.camera.add(new CamKey(round2(sample[0]), new Vec3(sample[1], sample[2], sample[3]),
+                    (float) sample[4], (float) sample[5], fov, shake, false, "linear", 0f));
+        }
+        current.camera.sort(Comparator.comparingDouble(CamKey::t));
+        lastRecordCount = path.size();
+        return path.size();
+    }
+
+    public static void undoRecording() {
+        if (current == null || recBackup == null) return;
+        current.camera.clear();
+        current.camera.addAll(recBackup);
+        recBackup = null;
+    }
+
+    /** Se queda con las muestras que hacen falta para que el recorrido siga viéndose igual (Ramer-Douglas-Peucker con el tiempo como parametro). */
+    private static List<double[]> simplifyPath(List<double[]> pts) {
+        int n = pts.size();
+        boolean[] keep = new boolean[n];
+        keep[0] = true;
+        keep[n - 1] = true;
+        java.util.Deque<int[]> stack = new java.util.ArrayDeque<>();
+        stack.push(new int[]{0, n - 1});
+        while (!stack.isEmpty()) {
+            int[] seg = stack.pop();
+            int lo = seg[0], hi = seg[1];
+            if (hi - lo < 2) continue;
+            double[] a = pts.get(lo), b = pts.get(hi);
+            double span = Math.max(1e-9, b[0] - a[0]);
+            double worst = 0;
+            int worstIndex = -1;
+            for (int i = lo + 1; i < hi; i++) {
+                double[] p = pts.get(i);
+                double u = (p[0] - a[0]) / span;
+                double dx = p[1] - (a[1] + (b[1] - a[1]) * u), dy = p[2] - (a[2] + (b[2] - a[2]) * u), dz = p[3] - (a[3] + (b[3] - a[3]) * u);
+                double posErr = Math.sqrt(dx * dx + dy * dy + dz * dz) / 0.06;                    // 6 cm
+                double yawErr = Math.abs(p[4] - (a[4] + (b[4] - a[4]) * u)) / 1.5;                // 1.5 grados
+                double pitchErr = Math.abs(p[5] - (a[5] + (b[5] - a[5]) * u)) / 1.5;
+                double err = Math.max(posErr, Math.max(yawErr, pitchErr));
+                if (err > worst) { worst = err; worstIndex = i; }
+            }
+            if (worst > 1.0 && worstIndex > 0) {
+                keep[worstIndex] = true;
+                stack.push(new int[]{lo, worstIndex});
+                stack.push(new int[]{worstIndex, hi});
+            }
+        }
+        // que no queden huecos de mas de 0.6 s entre claves (la curva entre claves muy separadas podria pasarse)
+        boolean changed = true;
+        while (changed) {
+            changed = false;
+            int prev = 0;
+            for (int i = 1; i < n; i++) {
+                if (!keep[i]) continue;
+                if (pts.get(i)[0] - pts.get(prev)[0] > 0.6 && i - prev > 1) {
+                    keep[(prev + i) / 2] = true;
+                    changed = true;
+                    break;
+                }
+                prev = i;
+            }
+        }
+        List<double[]> out = new ArrayList<>();
+        for (int i = 0; i < n; i++) if (keep[i]) out.add(pts.get(i));
+        return out;
+    }
+
     // ------------------------------------------------------------ edicion de claves de camara
     public record KeyInfo(double t, float shake, Double fov, boolean cut, String ease, float fade) {}
 
@@ -2590,6 +3002,7 @@ public final class CinematicPlayer {
             if (cue.fadeOut() > 0) o.addProperty("fade_out", round2(cue.fadeOut()));
             if (cue.length() > 0) o.addProperty("length", round2(cue.length()));
             if (cue.reverb() > 0) o.addProperty("reverb", round2(cue.reverb()));
+            if (cue.offset() > 0) o.addProperty("offset", round2(cue.offset()));
             audioArr.add(o);
         }
         root.add("audio", audioArr);

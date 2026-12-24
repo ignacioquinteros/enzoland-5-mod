@@ -12,17 +12,18 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Cuando una cinematica reproduce un sonido con reverb, el motor pide su stream a esta clase:
- * aca se le agrega el reverb al audio decodificado.
+ * Cuando una cinematica reproduce un sonido, el motor pide su stream a esta clase: aca se le recorta el inicio
+ * (si el audio arranca a mitad del archivo) y se le agrega el reverb al audio decodificado.
  */
 @Mixin(SoundBufferLibrary.class)
 public class SoundBufferLibraryMixin {
 
     @Inject(method = "getStream", at = @At("RETURN"), cancellable = true)
-    private void enzoland5$addReverb(Identifier identifier, boolean looping,
-                                     CallbackInfoReturnable<CompletableFuture<AudioStream>> cir) {
+    private void enzoland5$cinematicAudio(Identifier identifier, boolean looping,
+                                          CallbackInfoReturnable<CompletableFuture<AudioStream>> cir) {
         float reverb = CinematicPlayer.consumeStreamReverb();
-        if (reverb <= 0.01f) return;
-        cir.setReturnValue(cir.getReturnValue().thenApply(stream -> CinematicPlayer.wrapReverb(stream, reverb)));
+        double offset = CinematicPlayer.consumeStreamOffset();
+        if (reverb <= 0.01f && offset <= 0.001) return;
+        cir.setReturnValue(cir.getReturnValue().thenApply(stream -> CinematicPlayer.wrapStream(stream, reverb, offset)));
     }
 }

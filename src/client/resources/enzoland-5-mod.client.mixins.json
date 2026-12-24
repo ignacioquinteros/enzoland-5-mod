@@ -13,7 +13,8 @@
 		"GameRendererFovMixin",
 		"ClientMannequinAccessor",
 		"ReyDispatcherMixin",
-		"SoundBufferLibraryMixin"
+		"SoundBufferLibraryMixin",
+		"MusicManagerMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1
