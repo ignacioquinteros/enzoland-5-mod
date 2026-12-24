@@ -28,7 +28,7 @@ public final class CombatClient {
     private static final double ATTACK_RANGE = 4.0;
 
     // --- Velocidades del combo de ataque por arma y paso ---
-    static final Map<String, Float> SWORD_SPEED = Map.of("1", 2.0f, "2", 2.0f, "3", 1.4f);
+    static final Map<String, Float> SWORD_SPEED = Map.of("1", 2.0f, "2", 2.0f, "3", 1.1f);
     static final Map<String, Float> AXE_SPEED = Map.of("1", 1.4f, "2", 1.4f, "3", 1.0f);
 
     static final Map<String, Float> SPEAR_SPEED = Map.of("1", 1.8f, "2", 1.8f, "3", 1.3f);

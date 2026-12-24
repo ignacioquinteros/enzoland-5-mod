@@ -4,6 +4,8 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
@@ -14,6 +16,7 @@ import org.joml.Vector4f;
  */
 public final class AimCrosshair {
     private static final double RANGE = 48.0;
+    private static final Identifier CROSSHAIR = Identifier.withDefaultNamespace("hud/crosshair");
     private static boolean visible;
     private static int x, y;
 
@@ -43,10 +46,8 @@ public final class AimCrosshair {
 
         HudRenderCallback.EVENT.register((graphics, delta) -> {
             if (!visible) return;
-            int color = 0xFFFFFFFF;
-            graphics.fill(x - 4, y, x + 5, y + 1, color);
-            graphics.fill(x, y - 4, x + 1, y, color);
-            graphics.fill(x, y + 1, x + 1, y + 5, color);
+            // La misma mira y mezcla que usa Minecraft: toma la textura de tu texture pack
+            graphics.blitSprite(RenderPipelines.CROSSHAIR, CROSSHAIR, x - 7, y - 7, 15, 15);
         });
     }
 }
