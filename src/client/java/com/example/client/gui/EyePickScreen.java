@@ -31,6 +31,7 @@ public class EyePickScreen extends Screen {
     private int lid;                 // color del parpado en RGB, -1 = automatico (el tono de piel)
     private int tool = 0;            // 0 = ojo, 1 = pupila, 2 = borrar, 3 = color de parpado
     private boolean painting = false;
+    private float pupilScale = 0.6f;   // tamano de la pupila al moverse
     private int previewLid = 0, previewQx = 0, previewQy = 0;
 
     public EyePickScreen(Screen parent, String actorId, CinematicPlayer.FaceData face) {
@@ -50,6 +51,7 @@ public class EyePickScreen extends Screen {
             area[p[1] * n + p[0]] = true;
         }
         this.lid = selection.lid();
+        this.pupilScale = selection.pupilScale();
     }
 
     private boolean inside(int x, int y) { return x >= 0 && y >= 0 && x < n && y < n; }
@@ -108,6 +110,8 @@ public class EyePickScreen extends Screen {
             bx += w + 4;
         }
 
+        list.add(new Btn("ps-", "-", previewX(), py + 40, 18, 16));
+        list.add(new Btn("ps+", "+", previewX() + 22, py + 40, 18, 16));
         list.add(new Btn("ok", "Aceptar", width / 2 - 90, height - 24, 80, 18));
         list.add(new Btn("cancel", "Cancelar", width / 2 + 10, height - 24, 80, 18));
         return list;
@@ -158,9 +162,11 @@ public class EyePickScreen extends Screen {
             case "U" -> { previewQx = 0; previewQy = -1; }
             case "D" -> { previewQx = 0; previewQy = 1; }
             case "ok" -> {
-                CinematicPlayer.setEyeSelection(actorId, points(area, n), points(pupil, n), lid);
+                CinematicPlayer.setEyeSelection(actorId, points(area, n), points(pupil, n), lid, pupilScale);
                 Minecraft.getInstance().setScreen(parent);
             }
+            case "ps-" -> pupilScale = Math.max(0.2f, Math.round((pupilScale - 0.1f) * 10f) / 10f);
+            case "ps+" -> pupilScale = Math.min(1.0f, Math.round((pupilScale + 0.1f) * 10f) / 10f);
             case "cancel" -> Minecraft.getInstance().setScreen(parent);
             default -> { }
         }
@@ -202,8 +208,9 @@ public class EyePickScreen extends Screen {
                 8, 38, 0xFFAAAAAA, true);
 
         drawFace(g, face.pixels(), gridX(), gridY(), true);
-        int[] preview = CinematicPlayer.previewEyes(face.pixels(), n, points(area, n), points(pupil, n), lid, previewLid, previewQx, previewQy);
-        drawFace(g, preview, previewX(), gridY(), false);
+        int[] preview = CinematicPlayer.previewEyes(face.pixels(), n, points(area, n), points(pupil, n), lid, pupilScale,
+                previewLid, previewQx, previewQy);
+        drawPreview(g, preview, n * CinematicPlayer.eyeUpscale(n), previewX(), gridY());
         g.drawString(font, "Original (celeste = ojo, violeta = pupila)", gridX(), gridY() - 10, 0xFF00E5FF, true);
         g.drawString(font, "Vista previa", previewX(), gridY() - 10, 0xFF9FE870, true);
 
@@ -220,6 +227,28 @@ public class EyePickScreen extends Screen {
         g.drawString(font, "Parpado:", sx - 50, 8, 0xFFFFFFFF, true);
         if (lid >= 0) g.fill(sx, 4, sx + 16, 20, 0xFF000000 | lid);
         else g.drawString(font, "auto", sx, 8, 0xFFAAAAAA, true);
+
+        int py = gridY() + n * cell() + 8;
+        g.drawString(font, String.format(java.util.Locale.ROOT, "Tamano de pupila: %d%%", Math.round(pupilScale * 100)),
+                previewX() + 46, py + 44, 0xFFFFFFFF, true);
+        int areaCount = 0, pupilCount = 0;
+        for (int i = 0; i < area.length; i++) { if (area[i]) areaCount++; if (pupil[i]) pupilCount++; }
+        if (pupilCount > 0 && areaCount == pupilCount) {
+            g.drawString(font, "Falta el blanco del ojo: pintalo tambien con la herramienta Ojo, asi la pupila tiene lugar para moverse.",
+                    8, height - 40, 0xFFFF8080, true);
+        }
+    }
+
+    /** Dibuja la vista previa, que puede tener mas pixeles que la cara original (la cara se amplia para poder achicar la pupila). */
+    private void drawPreview(GuiGraphics g, int[] pixels, int r, int ox, int oy) {
+        int box = n * cell();
+        for (int y = 0; y < r; y++) {
+            for (int x = 0; x < r; x++) {
+                int c = pixels[y * r + x];
+                int color = ((c >>> 24) & 255) == 0 ? 0xFF303030 : (0xFF000000 | (c & 0xFFFFFF));
+                g.fill(ox + x * box / r, oy + y * box / r, ox + (x + 1) * box / r, oy + (y + 1) * box / r, color);
+            }
+        }
     }
 
     // ------------------------------------------------------------ entrada

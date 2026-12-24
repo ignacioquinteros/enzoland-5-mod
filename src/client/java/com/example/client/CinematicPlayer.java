@@ -246,7 +246,8 @@ public final class CinematicPlayer {
                 if (o.has("eye_area")) {
                     List<int[]> area = readPoints(o.getAsJsonArray("eye_area"));
                     List<int[]> pupil = o.has("eye_pupil") ? readPoints(o.getAsJsonArray("eye_pupil")) : new ArrayList<>();
-                    c.eyeSetups.put(e.getKey(), new EyeSetup(area, pupil, o.has("eye_lid") ? o.get("eye_lid").getAsInt() : -1));
+                    c.eyeSetups.put(e.getKey(), new EyeSetup(area, pupil, o.has("eye_lid") ? o.get("eye_lid").getAsInt() : -1,
+                            o.has("eye_pupil_scale") ? o.get("eye_pupil_scale").getAsFloat() : 0.6f));
                 }
             }
         }
@@ -1227,15 +1228,17 @@ public final class CinematicPlayer {
     // ------------------------------------------------------------ ojos a partir de los pixeles elegidos
     private static final class EyeSetup {
         final List<int[]> area;   // pixeles de la cara (de cada ojo) donde pueden verse los parpados y la pupila
-        final List<int[]> pupil;  // pixeles de la pupila (se mueve dentro del area)
+        final List<int[]> pupil;  // pixeles de la pupila
         final int lid;            // color del parpado en RGB (-1 = automatico: el tono de piel)
+        final float pupilScale;   // tamano de la pupila al moverse (1.0 = igual que la elegida, 0.5 = la mitad)
         final int sig;
 
-        EyeSetup(List<int[]> area, List<int[]> pupil, int lid) {
+        EyeSetup(List<int[]> area, List<int[]> pupil, int lid, float pupilScale) {
             this.area = area;
             this.pupil = pupil;
             this.lid = lid;
-            int h = 17 * lid;
+            this.pupilScale = pupilScale;
+            int h = 17 * lid + Float.floatToIntBits(pupilScale);
             for (int[] p : area) h = h * 31 + p[0] * 131 + p[1];
             for (int[] p : pupil) h = h * 37 + p[0] * 151 + p[1] + 7;
             this.sig = h;
@@ -1246,7 +1249,7 @@ public final class CinematicPlayer {
 
     public record FaceData(int size, int[] pixels) {}
 
-    public record EyeSelection(List<int[]> area, List<int[]> pupil, int lid) {}
+    public record EyeSelection(List<int[]> area, List<int[]> pupil, int lid, float pupilScale) {}
 
     private static final Map<String, FaceBase> BASE_CACHE = new HashMap<>();
     private static final Map<String, Identifier> PROC_CACHE = new HashMap<>();
@@ -1306,14 +1309,14 @@ public final class CinematicPlayer {
 
     public static EyeSelection eyeSelection(String actorId) {
         EyeSetup setup = current == null ? null : current.eyeSetups.get(actorId);
-        if (setup == null) return new EyeSelection(new ArrayList<>(), new ArrayList<>(), -1);
-        return new EyeSelection(new ArrayList<>(setup.area), new ArrayList<>(setup.pupil), setup.lid);
+        if (setup == null) return new EyeSelection(new ArrayList<>(), new ArrayList<>(), -1, 0.6f);
+        return new EyeSelection(new ArrayList<>(setup.area), new ArrayList<>(setup.pupil), setup.lid, setup.pupilScale);
     }
 
-    public static void setEyeSelection(String actorId, List<int[]> area, List<int[]> pupil, int lid) {
+    public static void setEyeSelection(String actorId, List<int[]> area, List<int[]> pupil, int lid, float pupilScale) {
         if (current == null) return;
         if (area.isEmpty()) current.eyeSetups.remove(actorId);
-        else current.eyeSetups.put(actorId, new EyeSetup(area, pupil, lid));
+        else current.eyeSetups.put(actorId, new EyeSetup(area, pupil, lid, pupilScale));
         for (Actor a : actors) if (a.id.equals(actorId)) a.procLid = -1; // fuerza a recalcular los ojos
     }
 
@@ -1400,67 +1403,121 @@ public final class CinematicPlayer {
         return true;
     }
 
+    /** Factor de ampliacion de la cara: la cara se compone con al menos 32 x 32 pixeles, asi la pupila puede ser mas chica que un pixel de la skin. */
+    public static int eyeUpscale(int n) { return Math.max(1, 32 / n); }
+
+    private static void fillBlock(boolean[] mask, int[] point, int n, int u, int r) {
+        if (point[0] < 0 || point[1] < 0 || point[0] >= n || point[1] >= n) return;
+        for (int dy = 0; dy < u; dy++) {
+            for (int dx = 0; dx < u; dx++) mask[(point[1] * u + dy) * r + point[0] * u + dx] = true;
+        }
+    }
+
+    private static boolean shiftedFits(List<int[]> cells, int sx, int sy, boolean[] inArea, int r) {
+        for (int[] q : cells) {
+            int x = q[0] + sx, y = q[1] + sy;
+            if (x < 0 || y < 0 || x >= r || y >= r || !inArea[y * r + x]) return false;
+        }
+        return true;
+    }
+
+    /** Cuanto se puede desplazar la pupila en una direccion sin salirse del ojo. */
+    private static int maxRoom(List<int[]> cells, int dirX, int dirY, boolean[] inArea, int r) {
+        int t = 0;
+        while (t < r && shiftedFits(cells, dirX * (t + 1), dirY * (t + 1), inArea, r)) t++;
+        return t;
+    }
+
     /**
      * Compone la cara con los ojos en un estado: lidLevel de 0 (abiertos) a 4 (cerrados), qx de -2 a 2 y qy de -1 a 1
-     * (hacia donde mira la pupila, en pixeles de la imagen). Cada ojo (grupo de pixeles conectados) se resuelve solo.
+     * (hacia donde mira la pupila, en pixeles de la imagen). La cara se amplia (eyeUpscale) y la pupila se reduce
+     * a pupilScale de su tamano, asi tiene lugar para moverse dentro del blanco del ojo. Devuelve (n * u) x (n * u) pixeles.
      */
-    private static int[] composeFace(int[] face, int n, List<int[]> areaPts, List<int[]> pupilPts, int lidRgb, int lidLevel, int qx, int qy) {
-        int[] out = face.clone();
-        boolean[] inArea = new boolean[n * n];
-        boolean[] isPupil = new boolean[n * n];
-        for (int[] p : areaPts) if (p[0] >= 0 && p[1] >= 0 && p[0] < n && p[1] < n) inArea[p[1] * n + p[0]] = true;
-        for (int[] p : pupilPts) {
-            if (p[0] < 0 || p[1] < 0 || p[0] >= n || p[1] >= n) continue;
-            isPupil[p[1] * n + p[0]] = true;
-            inArea[p[1] * n + p[0]] = true;
-        }
+    private static int[] composeFace(int[] face, int n, List<int[]> areaPts, List<int[]> pupilPts, int lidRgb,
+                                     float pupilScale, int lidLevel, int qx, int qy) {
+        int u = eyeUpscale(n);
+        int r = n * u;
+        int[] out = new int[r * r];
+        for (int y = 0; y < r; y++) for (int x = 0; x < r; x++) out[y * r + x] = face[(y / u) * n + (x / u)];
+        int[] big = out.clone();
 
+        boolean[] areaN = new boolean[n * n];
+        for (int[] pt : areaPts) if (pt[0] >= 0 && pt[1] >= 0 && pt[0] < n && pt[1] < n) areaN[pt[1] * n + pt[0]] = true;
+        for (int[] pt : pupilPts) if (pt[0] >= 0 && pt[1] >= 0 && pt[0] < n && pt[1] < n) areaN[pt[1] * n + pt[0]] = true;
         List<Integer> outside = new ArrayList<>();
-        for (int i = 0; i < n * n; i++) if (!inArea[i] && ((face[i] >>> 24) & 255) > 0) outside.add(face[i]);
+        for (int i = 0; i < n * n; i++) if (!areaN[i] && ((face[i] >>> 24) & 255) > 0) outside.add(face[i]);
         int lidColor = lidRgb >= 0 ? (0xFF000000 | lidRgb) : mostCommon(outside, 0xFFD2A57F);
         int lash = darkenArgb(lidColor, 0.65f);
 
-        for (List<Integer> cluster : clustersOf(inArea, n)) {
-            int minX = n, maxX = -1, minY = n, maxY = -1;
+        boolean[] inArea = new boolean[r * r];
+        boolean[] isPupil = new boolean[r * r];
+        for (int[] pt : areaPts) fillBlock(inArea, pt, n, u, r);
+        for (int[] pt : pupilPts) {
+            fillBlock(isPupil, pt, n, u, r);
+            fillBlock(inArea, pt, n, u, r);
+        }
+
+        for (List<Integer> cluster : clustersOf(inArea, r)) {
+            int minX = r, maxX = -1, minY = r, maxY = -1;
             List<Integer> pupilCells = new ArrayList<>(), others = new ArrayList<>();
             for (int c : cluster) {
-                int x = c % n, y = c / n;
+                int x = c % r, y = c / r;
                 minX = Math.min(minX, x); maxX = Math.max(maxX, x);
                 minY = Math.min(minY, y); maxY = Math.max(maxY, y);
-                if (isPupil[c]) pupilCells.add(c); else others.add(face[c]);
+                if (isPupil[c]) pupilCells.add(c); else others.add(big[c]);
             }
 
-            if (!pupilCells.isEmpty() && (qx != 0 || qy != 0)) {
-                int pMinX = n, pMaxX = -1, pMinY = n, pMaxY = -1;
+            if (!pupilCells.isEmpty() && (qx != 0 || qy != 0 || pupilScale < 0.999f)) {
+                int pMinX = r, pMaxX = -1, pMinY = r, pMaxY = -1;
                 for (int c : pupilCells) {
-                    int x = c % n, y = c / n;
+                    int x = c % r, y = c / r;
                     pMinX = Math.min(pMinX, x); pMaxX = Math.max(pMaxX, x);
                     pMinY = Math.min(pMinY, y); pMaxY = Math.max(pMaxY, y);
                 }
-                int roomLeft = pMinX - minX, roomRight = maxX - pMaxX, roomUp = pMinY - minY, roomDown = maxY - pMaxY;
+                double cx = (pMinX + pMaxX + 1) / 2.0, cy = (pMinY + pMaxY + 1) / 2.0;
+                double halfW = (pMaxX - pMinX + 1) / 2.0, halfH = (pMaxY - pMinY + 1) / 2.0;
+
+                // pupila reducida: cada pixel destino toma el color del pixel de la pupila original que le corresponde
+                List<int[]> shrunk = new ArrayList<>();
+                for (int y = (int) Math.floor(cy - halfH); y <= (int) Math.ceil(cy + halfH); y++) {
+                    for (int x = (int) Math.floor(cx - halfW); x <= (int) Math.ceil(cx + halfW); x++) {
+                        int ox = (int) Math.floor(cx + (x + 0.5 - cx) / pupilScale);
+                        int oy = (int) Math.floor(cy + (y + 0.5 - cy) / pupilScale);
+                        if (ox < 0 || oy < 0 || ox >= r || oy >= r || !isPupil[oy * r + ox]) continue;
+                        shrunk.add(new int[]{x, y, big[oy * r + ox]});
+                    }
+                }
+
+                int roomLeft = maxRoom(shrunk, -1, 0, inArea, r), roomRight = maxRoom(shrunk, 1, 0, inArea, r);
+                int roomUp = maxRoom(shrunk, 0, -1, inArea, r), roomDown = maxRoom(shrunk, 0, 1, inArea, r);
                 int sx = qx < 0 ? -(int) Math.round(-qx / 2.0 * roomLeft) : (int) Math.round(qx / 2.0 * roomRight);
                 int sy = qy < 0 ? -roomUp : (qy > 0 ? roomDown : 0);
-                while ((sx != 0 || sy != 0) && !pupilFits(pupilCells, sx, sy, inArea, n)) {
+                while ((sx != 0 || sy != 0) && !shiftedFits(shrunk, sx, sy, inArea, r)) {
                     if (Math.abs(sx) >= Math.abs(sy)) sx -= Integer.signum(sx);
                     else sy -= Integer.signum(sy);
                 }
+
                 int sclera = mostCommon(others, lidColor);
                 for (int c : pupilCells) out[c] = sclera;
-                for (int c : pupilCells) out[(c / n + sy) * n + (c % n + sx)] = face[c];
+                for (int[] q : shrunk) {
+                    int x = q[0] + sx, y = q[1] + sy;
+                    if (x >= 0 && y >= 0 && x < r && y < r && inArea[y * r + x]) out[y * r + x] = q[2];
+                }
             }
 
             int cover = (int) Math.round(lidLevel / 4.0 * (maxY - minY + 1));
             if (cover > 0) {
-                for (int c : cluster) if (c / n < minY + cover) out[c] = lidColor;
-                for (int c : cluster) if (c / n == minY + cover - 1) out[c] = lash;
+                for (int c : cluster) if (c / r < minY + cover) out[c] = lidColor;
+                for (int c : cluster) if (c / r == minY + cover - 1) out[c] = lash;
             }
         }
         return out;
     }
 
-    /** Vista previa para el editor de pixeles. */
-    public static int[] previewEyes(int[] face, int n, List<int[]> area, List<int[]> pupil, int lid, int lidLevel, int qx, int qy) {
-        return composeFace(face, n, area, pupil, lid, lidLevel, qx, qy);
+    /** Vista previa para el editor de pixeles: devuelve (n * eyeUpscale) al cuadrado pixeles. */
+    public static int[] previewEyes(int[] face, int n, List<int[]> area, List<int[]> pupil, int lid, float pupilScale,
+                                    int lidLevel, int qx, int qy) {
+        return composeFace(face, n, area, pupil, lid, pupilScale, lidLevel, qx, qy);
     }
 
     private static Identifier procFrame(Identifier skin, FaceBase base, EyeSetup setup, int lidLevel, int qx, int qy) {
@@ -1470,13 +1527,20 @@ public final class CinematicPlayer {
 
         NativeImage src = base.image();
         int tile = base.tile();
+        int u = eyeUpscale(tile);
+        int r = tile * u;
         int[] face = new int[tile * tile];
         for (int y = 0; y < tile; y++) for (int x = 0; x < tile; x++) face[y * tile + x] = src.getPixel(tile + x, tile + y);
-        int[] composedFace = composeFace(face, tile, setup.area, setup.pupil, setup.lid, lidLevel, qx, qy);
+        int[] composedFace = composeFace(face, tile, setup.area, setup.pupil, setup.lid, setup.pupilScale, lidLevel, qx, qy);
 
-        NativeImage composed = new NativeImage(src.getWidth(), src.getHeight(), false);
-        for (int y = 0; y < src.getHeight(); y++) for (int x = 0; x < src.getWidth(); x++) composed.setPixel(x, y, src.getPixel(x, y));
-        for (int y = 0; y < tile; y++) for (int x = 0; x < tile; x++) composed.setPixel(tile + x, tile + y, composedFace[y * tile + x]);
+        // La skin completa se amplia u veces (cada pixel pasa a ser un bloque) para que la cara tenga lugar para detalles mas chicos.
+        NativeImage composed = new NativeImage(src.getWidth() * u, src.getHeight() * u, false);
+        for (int y = 0; y < composed.getHeight(); y++) {
+            for (int x = 0; x < composed.getWidth(); x++) composed.setPixel(x, y, src.getPixel(x / u, y / u));
+        }
+        for (int y = 0; y < r; y++) {
+            for (int x = 0; x < r; x++) composed.setPixel(tile * u + x, tile * u + y, composedFace[y * r + x]);
+        }
 
         Identifier id = Identifier.fromNamespaceAndPath("enzoland5-dynamic", "eyeproc/" + (procCounter++));
         Minecraft.getInstance().getTextureManager().register(id, new DynamicTexture(() -> id.toString(), composed));
@@ -2165,6 +2229,7 @@ public final class CinematicPlayer {
                 o.add("eye_area", pointsToJson(eyeSetup.area));
                 o.add("eye_pupil", pointsToJson(eyeSetup.pupil));
                 if (eyeSetup.lid >= 0) o.addProperty("eye_lid", eyeSetup.lid);
+                o.addProperty("eye_pupil_scale", round2(eyeSetup.pupilScale));
             }
             actorsObj.add(e.getKey(), o);
         }
