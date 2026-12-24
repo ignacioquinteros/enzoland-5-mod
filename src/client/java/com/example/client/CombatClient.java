@@ -31,6 +31,23 @@ public final class CombatClient {
     static final Map<String, Float> SWORD_SPEED = Map.of("1", 2.0f, "2", 2.0f, "3", 1.4f);
     static final Map<String, Float> AXE_SPEED = Map.of("1", 1.4f, "2", 1.4f, "3", 1.0f);
 
+    static final Map<String, Float> SPEAR_SPEED = Map.of("1", 1.8f, "2", 1.8f, "3", 1.3f);
+    static final Map<String, Float> MACE_SPEED = Map.of("1", 1.2f, "2", 1.2f, "3", 0.9f);
+
+    static Map<String, Float> speedsFor(String weapon) {
+        return switch (weapon) {
+            case "sword" -> SWORD_SPEED;
+            case "axe" -> AXE_SPEED;
+            case "spear" -> SPEAR_SPEED;
+            case "mace" -> MACE_SPEED;
+            default -> null; // arco y ballesta no tienen combo
+        };
+    }
+
+    // Mantener R: despues de la animacion de parry el escudo queda en alto
+    private static final long SHIELD_HOLD_DELAY_MS = 550;
+    private static boolean shieldHeld = false;
+
     private static final long DOUBLE_TAP_WINDOW_MS = 300;
     private static long lastLeftPressTime = 0;
     private static boolean wasLeftDownLastTick = false;
@@ -64,14 +81,6 @@ public final class CombatClient {
     private static boolean attackAnimationRunning = false;
     private static long attackAnimationEndTime = 0;
     private static boolean wasAttackDownLastTick = false;
-    private static String weaponNameForSlot(int slot) {
-        return switch (slot) {
-            case 0 -> "sword";
-            case 1 -> "axe";
-            default -> null; // slot 2 (arco) no tiene combo por ahora
-        };
-    }
-
     private CombatClient() {}
 
     public static void register() {
@@ -157,6 +166,7 @@ public final class CombatClient {
             long now = System.currentTimeMillis();
             if (now - lastLeftPressTime <= DOUBLE_TAP_WINDOW_MS && isOnGround && !inDialogue) {
                 if (tryStartDashCooldown(now)) {
+                    lowerShield(localUuid);
                     ActionAnimations.play(localUuid, "dash_left", false, ActionAnimations.DEFAULT_SPEED, false);
                     ClientPlayNetworking.send(new PlayerActionPayload("dash_left", ""));
                 }
@@ -165,12 +175,13 @@ public final class CombatClient {
         }
         wasLeftDownLastTick = isLeftDownNow;
 
-        // --- Doble-D: dash derecha (reutiliza dash_left espejada; se permite agachado) ---
+        // --- Doble-D: dash derecha (animacion propia; se permite agachado) ---
         if (isRightDownNow && !wasRightDownLastTick) {
             long now = System.currentTimeMillis();
             if (now - lastRightPressTime <= DOUBLE_TAP_WINDOW_MS && isOnGround && !inDialogue) {
                 if (tryStartDashCooldown(now)) {
-                    ActionAnimations.play(localUuid, "dash_left", true, ActionAnimations.DEFAULT_SPEED, false);
+                    lowerShield(localUuid);
+                    ActionAnimations.play(localUuid, "dash_right", false, ActionAnimations.DEFAULT_SPEED, false);
                     ClientPlayNetworking.send(new PlayerActionPayload("dash_right", ""));
                 }
             }
@@ -197,6 +208,18 @@ public final class CombatClient {
             }
         }
 
+        // --- Escudo en alto mientras se siga apretando R ---
+        boolean canShield = PARRY_KEY.isDown() && isOnGround && !isCrouching && !inDialogue
+                && !Minecraft.getInstance().player.isUsingItem();
+        if (!canShield) {
+            lowerShield(localUuid);
+        } else if (!shieldHeld && lastParryTriggerTime > lastDashTriggerTime
+                && System.currentTimeMillis() - lastParryTriggerTime >= SHIELD_HOLD_DELAY_MS) {
+            shieldHeld = true;
+            ActionAnimations.loop(localUuid, "shield_hold");
+            ClientPlayNetworking.send(new PlayerActionPayload("shield_up", ""));
+        }
+
         // --- Combo de ataque (click izquierdo, no se puede agachado) ---
         int currentSlot = Minecraft.getInstance().player.getInventory().getSelectedSlot();
         if (currentSlot != lastWeaponSlot) {
@@ -212,9 +235,9 @@ public final class CombatClient {
 
         boolean isAttackDownNow = Minecraft.getInstance().options.keyAttack.isDown();
         if (isAttackDownNow && !wasAttackDownLastTick) {
-            String weapon = weaponNameForSlot(currentSlot);
-            if (weapon != null && !attackAnimationRunning && isOnGround && !isCrouching && !inDialogue) {
-                Map<String, Float> speedMap = weapon.equals("sword") ? SWORD_SPEED : AXE_SPEED;
+            String weapon = Weapons.type(Minecraft.getInstance().player.getMainHandItem());
+            if (weapon != null && speedsFor(weapon) != null && !shieldHeld && !attackAnimationRunning && isOnGround && !isCrouching && !inDialogue) {
+                Map<String, Float> speedMap = speedsFor(weapon);
                 float speed = speedMap.get(String.valueOf(comboStep));
                 String animationName = "attack_" + weapon + "_" + comboStep;
 
@@ -244,6 +267,13 @@ public final class CombatClient {
                 Enzoland5CameraState.clearLockedTarget();
             }
         }
+    }
+
+    private static void lowerShield(UUID localUuid) {
+        if (!shieldHeld) return;
+        shieldHeld = false;
+        ActionAnimations.loop(localUuid, "stop");
+        ClientPlayNetworking.send(new PlayerActionPayload("shield_down", ""));
     }
 
     private static boolean tryStartDashCooldown(long now) {

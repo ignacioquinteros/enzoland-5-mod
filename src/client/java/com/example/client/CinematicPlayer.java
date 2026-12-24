@@ -19,6 +19,16 @@ import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.client.resources.sounds.SoundInstance;
 import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.util.RandomSource;
+import net.minecraft.client.resources.sounds.AbstractSoundInstance;
+import net.minecraft.client.resources.sounds.Sound;
+import net.minecraft.client.sounds.AudioStream;
+import net.minecraft.client.sounds.SoundBufferLibrary;
+import javax.sound.sampled.AudioFormat;
+import java.nio.ByteBuffer;
+import java.util.concurrent.CompletableFuture;
+import org.lwjgl.BufferUtils;
 import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.entity.ClientMannequin;
 import net.minecraft.client.renderer.texture.DynamicTexture;
@@ -65,8 +75,12 @@ public final class CinematicPlayer {
     private record Subtitle(double t, String speaker, String text, double duration) {}
     /** Giro (en grados) de un hueso del actor en un instante: rx = cabeceo, ry = giro, rz = inclinacion. */
     private record BoneKey(double t, String bone, float rx, float ry, float rz, float bend) {}
-    /** Sonido de la escena: musica o efecto que arranca en el instante t. */
-    private record AudioCue(double t, String sound, float volume) {}
+    /**
+     * Sonido de la escena: musica o efecto que arranca en el instante t.
+     * fadeIn / fadeOut en segundos; length = cuanto suena (0 = hasta que termina solo; la musica con length 0 se apaga al final de la escena);
+     * reverb de 0 a 1.
+     */
+    private record AudioCue(double t, String sound, float volume, float fadeIn, float fadeOut, double length, float reverb) {}
     /** Estado de los ojos desde el instante t: look = hacia donde miran, lids = parpados. */
     private record EyeKey(double t, String look, String lids) {}
     private record Event(double t, String actor, String anim) {}
@@ -320,7 +334,11 @@ public final class CinematicPlayer {
             for (JsonElement el : root.getAsJsonArray("audio")) {
                 JsonObject o = el.getAsJsonObject();
                 c.audio.add(new AudioCue(o.get("t").getAsDouble(), o.get("sound").getAsString(),
-                        o.has("volume") ? o.get("volume").getAsFloat() : 1.0f));
+                        o.has("volume") ? o.get("volume").getAsFloat() : 1.0f,
+                        o.has("fade_in") ? o.get("fade_in").getAsFloat() : 0f,
+                        o.has("fade_out") ? o.get("fade_out").getAsFloat() : 0f,
+                        o.has("length") ? o.get("length").getAsDouble() : 0.0,
+                        o.has("reverb") ? o.get("reverb").getAsFloat() : 0f));
             }
             c.audio.sort(Comparator.comparingDouble(AudioCue::t));
         }
@@ -629,9 +647,10 @@ public final class CinematicPlayer {
             for (int i = 0; i < current.audio.size(); i++) {
                 AudioCue cue = current.audio.get(i);
                 if (cue.t() > t || !firedAudio.add(i)) continue;
-                playSound(cue.sound(), cue.volume());
+                playCue(cue, false);
             }
         }
+        updateSounds(t);
     }
 
     private static float turnToward(float current, float target, float maxStep) {
@@ -860,7 +879,7 @@ public final class CinematicPlayer {
 
     // ------------------------------------------------------------ subtitulos y audio
     public record SubtitleInfo(double t, String speaker, String text, double duration) {}
-    public record AudioInfo(double t, String sound, float volume) {}
+    public record AudioInfo(double t, String sound, float volume, float fadeIn, float fadeOut, double length, float reverb) {}
 
     public static int subtitleCount() { return current == null ? 0 : current.subtitles.size(); }
 
@@ -920,7 +939,7 @@ public final class CinematicPlayer {
     public static AudioInfo audioInfo(int i) {
         if (current == null || i < 0 || i >= current.audio.size()) return null;
         AudioCue cue = current.audio.get(i);
-        return new AudioInfo(cue.t(), cue.sound(), cue.volume());
+        return new AudioInfo(cue.t(), cue.sound(), cue.volume(), cue.fadeIn(), cue.fadeOut(), cue.length(), cue.reverb());
     }
 
     public static List<Double> audioTimes() {
@@ -939,7 +958,7 @@ public final class CinematicPlayer {
 
     public static int addAudio(double t, String sound) {
         if (current == null) return -1;
-        AudioCue nc = new AudioCue(round2(t), sound, 1.0f);
+        AudioCue nc = new AudioCue(round2(t), sound, 1.0f, 0f, 0f, 0.0, 0f);
         current.audio.add(nc);
         current.audio.sort(Comparator.comparingDouble(AudioCue::t));
         int index = current.audio.indexOf(nc);
@@ -947,13 +966,27 @@ public final class CinematicPlayer {
         return index;
     }
 
-    /** field: "t" o "volume". */
+    /** field: "t", "volume", "fadein", "fadeout", "length" o "reverb". */
     public static int adjustAudio(int i, String field, double delta) {
         AudioInfo a = audioInfo(i);
         if (a == null) return i;
-        double t = field.equals("t") ? round2(Math.max(0.0, Math.min(current.duration, a.t() + delta))) : a.t();
-        float v = field.equals("volume") ? (float) Math.max(0.0, Math.min(2.0, round2(a.volume() + delta))) : a.volume();
-        return replaceAudio(i, new AudioCue(t, a.sound(), v));
+        double t = a.t();
+        float volume = a.volume(), fadeIn = a.fadeIn(), fadeOut = a.fadeOut(), reverb = a.reverb();
+        double length = a.length();
+        switch (field) {
+            case "t" -> t = round2(Math.max(0.0, Math.min(current.duration, a.t() + delta)));
+            case "volume" -> volume = (float) Math.max(0.0, Math.min(2.0, round2(a.volume() + delta)));
+            case "fadein" -> fadeIn = (float) Math.max(0.0, Math.min(30.0, round2(a.fadeIn() + delta)));
+            case "fadeout" -> fadeOut = (float) Math.max(0.0, Math.min(30.0, round2(a.fadeOut() + delta)));
+            case "length" -> {
+                // 0 = automatico; al subir desde 0 arranca en 1 s, y al bajar de 1 s vuelve a automatico
+                double v = round2(a.length() + delta);
+                length = v < 0.5 ? 0.0 : Math.min(600.0, Math.max(1.0, v));
+            }
+            case "reverb" -> reverb = (float) Math.max(0.0, Math.min(1.0, round2(a.reverb() + delta)));
+            default -> { }
+        }
+        return replaceAudio(i, new AudioCue(t, a.sound(), volume, fadeIn, fadeOut, length, reverb));
     }
 
     public static void deleteAudio(int i) {
@@ -965,6 +998,7 @@ public final class CinematicPlayer {
     /** Sonidos disponibles: los eventos "music.*", "fx.*" y "dialog.*" del sounds.json del mod. */
     public static List<String> availableSounds() {
         List<String> ids = new ArrayList<>();
+        STREAMED_CACHE.clear();
         try {
             var resource = Minecraft.getInstance().getResourceManager()
                     .getResource(Identifier.fromNamespaceAndPath("enzoland-5-mod", "sounds.json"));
@@ -984,25 +1018,281 @@ public final class CinematicPlayer {
     }
 
     public static void playSound(String id, float volume) {
-        Minecraft mc = Minecraft.getInstance();
-        try {
-            SoundEvent event = SoundEvent.createVariableRangeEvent(Identifier.parse(id));
-            SoundInstance instance = id.contains(":music.")
-                    ? SimpleSoundInstance.forMusic(event)
-                    : SimpleSoundInstance.forUI(event, 1.0f, volume);
-            mc.getSoundManager().play(instance);
-            activeSounds.add(instance);
-        } catch (Exception e) {
-            say("No se pudo reproducir " + id + ": " + e.getMessage());
-        }
+        playCue(new AudioCue(0, id, volume, 0f, 0f, 0.0, 0f), true);
     }
 
     public static void previewSound(String id, float volume) { playSound(id, volume); }
+
+    /** Prueba una marca de audio con su volumen, fades, duracion y reverb. */
+    public static void previewAudio(int i) {
+        AudioInfo a = audioInfo(i);
+        if (a == null) return;
+        stopPreviews();
+        playCue(new AudioCue(a.t(), a.sound(), a.volume(), a.fadeIn(), a.fadeOut(), a.length(), a.reverb()), true);
+    }
+
+    /** True si el evento esta marcado con "stream": true en sounds.json (el reverb solo funciona con sonidos en streaming). */
+    public static boolean isStreamed(String id) {
+        Boolean cached = STREAMED_CACHE.get(id);
+        if (cached != null) return cached;
+        boolean streamed = false;
+        try {
+            var resource = Minecraft.getInstance().getResourceManager()
+                    .getResource(Identifier.fromNamespaceAndPath("enzoland-5-mod", "sounds.json"));
+            if (resource.isPresent()) {
+                try (Reader reader = resource.get().openAsReader()) {
+                    JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
+                    JsonObject event = root.getAsJsonObject(id.substring(id.indexOf(':') + 1));
+                    if (event != null && event.has("sounds")) {
+                        for (JsonElement el : event.getAsJsonArray("sounds")) {
+                            if (el.isJsonObject() && el.getAsJsonObject().has("stream")
+                                    && el.getAsJsonObject().get("stream").getAsBoolean()) streamed = true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        STREAMED_CACHE.put(id, streamed);
+        return streamed;
+    }
+
+    private static final Map<String, Boolean> STREAMED_CACHE = new HashMap<>();
+    private static float pendingStreamReverb = 0f;
+
+    /** Lo llama SoundBufferLibraryMixin: devuelve el reverb del sonido que se esta por reproducir (y lo apaga). */
+    public static float consumeStreamReverb() {
+        float v = pendingStreamReverb;
+        pendingStreamReverb = 0f;
+        return v;
+    }
+
+    /** Lo llama SoundBufferLibraryMixin: envuelve el stream de audio con el reverb. */
+    public static AudioStream wrapReverb(AudioStream stream, float reverb) { return new ReverbStream(stream, reverb); }
+    private static final List<ActiveCue> activeCues = new ArrayList<>();
+
+    private static final class ActiveCue {
+        final CueSound sound;
+        final AudioCue cue;
+        final boolean preview;
+        final long startNanos = System.nanoTime();
+
+        ActiveCue(CueSound sound, AudioCue cue, boolean preview) {
+            this.sound = sound;
+            this.cue = cue;
+            this.preview = preview;
+        }
+    }
+
+    /** Cuanto dura el sonido (para el fade out), o -1 si no se sabe: los efectos terminan solos; la musica se apaga al final de la escena. */
+    private static double cueLength(AudioCue cue, boolean preview) {
+        if (cue.length() > 0) return cue.length();
+        if (!preview && current != null && cue.sound().contains(":music.")) return Math.max(0.0, current.duration - cue.t());
+        return -1;
+    }
+
+    private static float smooth(double x) {
+        x = Math.max(0.0, Math.min(1.0, x));
+        return (float) (x * x * (3 - 2 * x));
+    }
+
+    /** Multiplicador de volumen por los fades, segun los segundos transcurridos desde que arranco el sonido. */
+    private static float cueGain(AudioCue cue, double local, double total) {
+        float in = cue.fadeIn() > 0 ? smooth(local / cue.fadeIn()) : 1f;
+        float out = (cue.fadeOut() > 0 && total > 0) ? smooth((total - local) / cue.fadeOut()) : 1f;
+        return in * out;
+    }
+
+    private static void playCue(AudioCue cue, boolean preview) {
+        Minecraft mc = Minecraft.getInstance();
+        try {
+            SoundEvent event = SoundEvent.createVariableRangeEvent(Identifier.parse(cue.sound()));
+            boolean music = cue.sound().contains(":music.");
+            CueSound instance = new CueSound(event, music ? SoundSource.MUSIC : SoundSource.MASTER, cue.reverb());
+            instance.setVol(cue.volume() * cueGain(cue, 0, cueLength(cue, preview)));
+            // El mixin SoundBufferLibraryMixin lee este valor cuando el motor pide el stream de este sonido (en la misma llamada).
+            pendingStreamReverb = cue.reverb();
+            try {
+                mc.getSoundManager().play(instance);
+            } finally {
+                pendingStreamReverb = 0f;
+            }
+            activeSounds.add(instance);
+            activeCues.add(new ActiveCue(instance, cue, preview));
+        } catch (Exception e) {
+            say("No se pudo reproducir " + cue.sound() + ": " + e.getMessage());
+        }
+    }
+
+    /** Aplica los fades al volumen de los sonidos que estan sonando y corta los que llegaron al final de su duracion. */
+    private static void updateSounds(double t) {
+        if (activeCues.isEmpty()) return;
+        Minecraft mc = Minecraft.getInstance();
+        Iterator<ActiveCue> it = activeCues.iterator();
+        while (it.hasNext()) {
+            ActiveCue a = it.next();
+            double local = a.preview ? (System.nanoTime() - a.startNanos) / 1e9 : t - a.cue.t();
+            double total = cueLength(a.cue, a.preview);
+            if (total > 0 && local >= total) {
+                mc.getSoundManager().stop(a.sound);
+                activeSounds.remove(a.sound);
+                it.remove();
+                continue;
+            }
+            a.sound.setVol(a.cue.volume() * cueGain(a.cue, local, total));
+        }
+    }
+
+    private static void stopPreviews() {
+        Minecraft mc = Minecraft.getInstance();
+        Iterator<ActiveCue> it = activeCues.iterator();
+        while (it.hasNext()) {
+            ActiveCue a = it.next();
+            if (!a.preview) continue;
+            mc.getSoundManager().stop(a.sound);
+            activeSounds.remove(a.sound);
+            it.remove();
+        }
+    }
 
     private static void stopSounds() {
         Minecraft mc = Minecraft.getInstance();
         for (SoundInstance instance : activeSounds) mc.getSoundManager().stop(instance);
         activeSounds.clear();
+        activeCues.clear();
+    }
+
+    /** Sonido con volumen modificable en vivo (para los fades) y reverb opcional aplicado al stream. */
+    private static final class CueSound extends AbstractSoundInstance {
+        private final float reverb;
+
+        CueSound(SoundEvent event, SoundSource source, float reverb) {
+            super(event, source, RandomSource.create());
+            this.reverb = reverb;
+            this.attenuation = SoundInstance.Attenuation.NONE;
+            this.relative = true;
+        }
+
+        void setVol(float v) { this.volume = v; }
+    }
+
+    /** Reverb (tipo Freeverb) aplicado al audio decodificado de un stream de 16 bits; al terminar el sonido deja sonar la cola. */
+    private static final class ReverbStream implements AudioStream {
+        private final AudioStream source;
+        private final AudioFormat format;
+        private final boolean supported;
+        private final int channels;
+        private final float wet, dry;
+        private final ReverbChannel left, right;
+        private boolean sourceDone = false;
+        private int tailFramesLeft;
+
+        ReverbStream(AudioStream source, float reverb) {
+            this.source = source;
+            this.format = source.getFormat();
+            this.channels = format.getChannels();
+            this.supported = format.getSampleSizeInBits() == 16 && !format.isBigEndian()
+                    && format.getEncoding() == AudioFormat.Encoding.PCM_SIGNED && (channels == 1 || channels == 2);
+            this.wet = reverb * 1.2f;
+            this.dry = 1.0f - 0.3f * reverb;
+            float rate = format.getSampleRate();
+            float feedback = 0.70f + 0.18f * reverb;
+            this.left = new ReverbChannel(rate, 0, feedback, 0.4f);
+            this.right = new ReverbChannel(rate, 23, feedback, 0.4f);
+            this.tailFramesLeft = (int) (rate * (0.8f + 3.2f * reverb));
+        }
+
+        @Override public AudioFormat getFormat() { return format; }
+
+        private static float sample(ByteBuffer b, int index) {
+            return (short) ((b.get(index) & 0xFF) | (b.get(index + 1) << 8)) / 32768f;
+        }
+
+        private static void put(ByteBuffer out, float v) {
+            int s = Math.round(Math.max(-1f, Math.min(1f, v)) * 32767f);
+            out.put((byte) (s & 255));
+            out.put((byte) ((s >> 8) & 255));
+        }
+
+        @Override
+        public ByteBuffer read(int size) throws java.io.IOException {
+            if (!supported) return source.read(size);
+            ByteBuffer in = null;
+            if (!sourceDone) {
+                in = source.read(size);
+                if (in == null || !in.hasRemaining()) {
+                    sourceDone = true;
+                    in = null;
+                }
+            }
+            int frameSize = 2 * channels;
+            int frames;
+            if (in != null) {
+                frames = in.remaining() / frameSize;
+            } else {
+                frames = Math.min(size / frameSize, tailFramesLeft);
+                tailFramesLeft -= Math.max(0, frames);
+                if (frames <= 0) return BufferUtils.createByteBuffer(0);
+            }
+            ByteBuffer out = BufferUtils.createByteBuffer(frames * frameSize);
+            int base = in != null ? in.position() : 0;
+            for (int f = 0; f < frames; f++) {
+                int at = base + f * frameSize;
+                float l = in != null ? sample(in, at) : 0f;
+                float r = channels == 2 ? (in != null ? sample(in, at + 2) : 0f) : l;
+                float feed = (channels == 2 ? (l + r) * 0.5f : l) * 0.03f;
+                put(out, l * dry + left.process(feed) * wet);
+                if (channels == 2) put(out, r * dry + right.process(feed) * wet);
+            }
+            out.flip();
+            return out;
+        }
+
+        @Override
+        public void close() throws java.io.IOException { source.close(); }
+    }
+
+    private static final class ReverbChannel {
+        private static final int[] COMB = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
+        private static final int[] ALLPASS = {556, 441, 341, 225};
+        private final float[][] combBuf = new float[COMB.length][];
+        private final int[] combIdx = new int[COMB.length];
+        private final float[] combStore = new float[COMB.length];
+        private final float[][] apBuf = new float[ALLPASS.length][];
+        private final int[] apIdx = new int[ALLPASS.length];
+        private final float feedback, damp;
+
+        ReverbChannel(float sampleRate, int spread, float feedback, float damp) {
+            float k = sampleRate / 44100f;
+            for (int i = 0; i < COMB.length; i++) combBuf[i] = new float[Math.max(8, Math.round((COMB[i] + spread) * k))];
+            for (int i = 0; i < ALLPASS.length; i++) apBuf[i] = new float[Math.max(8, Math.round((ALLPASS[i] + spread) * k))];
+            this.feedback = feedback;
+            this.damp = damp;
+        }
+
+        float process(float input) {
+            float out = 0f;
+            for (int i = 0; i < COMB.length; i++) {
+                float[] b = combBuf[i];
+                int idx = combIdx[i];
+                float y = b[idx];
+                combStore[i] = y * (1f - damp) + combStore[i] * damp;
+                b[idx] = input + combStore[i] * feedback;
+                if (++idx >= b.length) idx = 0;
+                combIdx[i] = idx;
+                out += y;
+            }
+            for (int i = 0; i < ALLPASS.length; i++) {
+                float[] b = apBuf[i];
+                int idx = apIdx[i];
+                float bufOut = b[idx];
+                float o = -out + bufOut;
+                b[idx] = out + bufOut * 0.5f;
+                if (++idx >= b.length) idx = 0;
+                apIdx[i] = idx;
+                out = o;
+            }
+            return out;
+        }
     }
 
     // ------------------------------------------------------------ ojos (pestaneo, pupilas, parpados)
@@ -2296,6 +2586,10 @@ public final class CinematicPlayer {
             o.addProperty("t", round2(cue.t()));
             o.addProperty("sound", cue.sound());
             o.addProperty("volume", round2(cue.volume()));
+            if (cue.fadeIn() > 0) o.addProperty("fade_in", round2(cue.fadeIn()));
+            if (cue.fadeOut() > 0) o.addProperty("fade_out", round2(cue.fadeOut()));
+            if (cue.length() > 0) o.addProperty("length", round2(cue.length()));
+            if (cue.reverb() > 0) o.addProperty("reverb", round2(cue.reverb()));
             audioArr.add(o);
         }
         root.add("audio", audioArr);

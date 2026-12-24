@@ -1,1 +1,10 @@
-{}
+{
+  "music.jojos_epic_version": {
+    "sounds": [
+      {
+        "name": "enzoland-5-mod:music/jojos_epic_version",
+        "stream": true
+      }
+    ]
+  }
+}

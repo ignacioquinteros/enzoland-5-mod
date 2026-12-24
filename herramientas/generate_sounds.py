@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 NAMESPACE = "enzoland-5-mod"
-FOLDERS = {"music": True, "fx": False, "dialog": False}  # carpeta -> reproducir en streaming
+FOLDERS = {"music": True, "fx": True, "dialog": True}  # carpeta -> reproducir en streaming (el reverb de las cinematicas lo necesita)
 GENERATED_PREFIXES = tuple(f"{folder}." for folder in FOLDERS)
 VALID = re.compile(r"^[a-z0-9_\-/]+$")
 

@@ -337,10 +337,11 @@ public class Enzoland5MODClient implements ClientModInitializer {
                         setBookStand(targetUuid, action.equals("book_open"));
                         return;
                     }
-                    boolean mirrored = action.equals("dash_right");
-                    String animationToPlay = ("dash_left".equals(action) || mirrored) ? "dash_left" : action;
-                    float speed = ActionAnimations.speedForAction(action);
-                    triggerActionAnimation(targetUuid, animationToPlay, mirrored, speed);
+                    if (action.equals("shield_up") || action.equals("shield_down")) {
+                        ActionAnimations.loop(targetUuid, action.equals("shield_up") ? "shield_hold" : "stop");
+                        return;
+                    }
+                    triggerActionAnimation(targetUuid, action, false, ActionAnimations.speedForAction(action));
                 } catch (IllegalArgumentException e) {
                     System.out.println("[DEBUG] UUID invalido en el broadcast: " + payload.playerUuid());
                 }
@@ -696,6 +697,8 @@ public class Enzoland5MODClient implements ClientModInitializer {
         ActionAnimations.register();
 
         RangedAim.register();
+        AimCrosshair.register();
+        ShieldFx.register();
     }
 
     private static List<String> splitIds(String csv) {

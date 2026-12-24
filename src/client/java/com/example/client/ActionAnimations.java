@@ -5,8 +5,6 @@ import com.zigythebird.playeranim.animation.PlayerRawAnimationBuilder;
 import com.zigythebird.playeranim.api.PlayerAnimationFactory;
 import com.zigythebird.playeranimcore.animation.layered.modifier.AdjustmentModifier;
 import com.zigythebird.playeranimcore.math.Vec3f;
-import net.minecraft.world.item.BowItem;
-import net.minecraft.world.item.CrossbowItem;
 import com.zigythebird.playeranimcore.animation.layered.modifier.MirrorModifier;
 import com.zigythebird.playeranimcore.animation.layered.modifier.SpeedModifier;
 import com.zigythebird.playeranimcore.enums.PlayState;
@@ -33,7 +31,17 @@ public final class ActionAnimations {
 
     private static final Map<UUID, String> loops = new HashMap<>();
 
+    /** Ultima animacion pedida a cada jugador, para saber cuando esconder el escudo. */
+    private static final Map<UUID, String> current = new HashMap<>();
+
     private ActionAnimations() {}
+
+    static boolean hidesShield(UUID uuid) {
+        ActionState state = actionStates.get(uuid);
+        String name = current.get(uuid);
+        return state != null && name != null && state.controller.isActive()
+                && (name.startsWith("attack_") || name.startsWith("dash_"));
+    }
 
     public static void register() {
         PlayerAnimationFactory.ANIMATION_DATA_FACTORY.registerFactory(
@@ -53,9 +61,7 @@ public final class ActionAnimations {
 
                     // Mientras apunta, brazos y cabeza siguen la altura de la mira.
                     controller.addModifierLast(new AdjustmentModifier(bone -> {
-                        boolean aiming = player.isUsingItem()
-                                && (player.getUseItem().getItem() instanceof BowItem
-                                || player.getUseItem().getItem() instanceof CrossbowItem);
+                        boolean aiming = player.isUsingItem() && Weapons.isRanged(player.getUseItem());
                         if (!aiming || !(bone.equals("right_arm") || bone.equals("left_arm") || bone.equals("head"))) {
                             return Optional.empty();
                         }
@@ -90,6 +96,12 @@ public final class ActionAnimations {
         if (action.startsWith("attack_axe_")) {
             return CombatClient.AXE_SPEED.get(action.substring("attack_axe_".length()));
         }
+        if (action.startsWith("attack_spear_")) {
+            return CombatClient.SPEAR_SPEED.get(action.substring("attack_spear_".length()));
+        }
+        if (action.startsWith("attack_mace_")) {
+            return CombatClient.MACE_SPEED.get(action.substring("attack_mace_".length()));
+        }
         return DEFAULT_SPEED; // dash_left, dash_right, parry
     }
 
@@ -99,6 +111,7 @@ public final class ActionAnimations {
         ActionState actionState = actionStates.get(uuid);
         if (actionState == null) return;
         play(uuid, animationName, false, 1.0f, false); // deja los modificadores como corresponde
+        current.put(uuid, animationName);
         actionState.controller.triggerAnimation(PlayerRawAnimationBuilder.begin()
                 .then(Identifier.fromNamespaceAndPath("enzoland-5-mod", animationName), Animation.LoopType.HOLD_ON_LAST_FRAME)
                 .build());
@@ -138,6 +151,7 @@ public final class ActionAnimations {
             actionState.mirrorModifier = null;
         }
 
+        current.put(targetUuid, animationName);
         actionState.controller.triggerAnimation(
                 loop ? buildLoopActionAnimation(animationName) : buildActionAnimation(animationName));
     }

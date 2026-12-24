@@ -468,7 +468,19 @@ public class CinematicEditorScreen extends Screen {
             y += ROW_H;
             list.add(new Btn("u_v-", "-", bx, y, 18, 16));
             list.add(new Btn("u_v+", "+", bx + 22, y, 18, 16));
-            y += ROW_H + 14;
+            y += ROW_H;
+            list.add(new Btn("u_fi-", "-", bx, y, 18, 16));
+            list.add(new Btn("u_fi+", "+", bx + 22, y, 18, 16));
+            y += ROW_H;
+            list.add(new Btn("u_fo-", "-", bx, y, 18, 16));
+            list.add(new Btn("u_fo+", "+", bx + 22, y, 18, 16));
+            y += ROW_H;
+            list.add(new Btn("u_l-", "-", bx, y, 18, 16));
+            list.add(new Btn("u_l+", "+", bx + 22, y, 18, 16));
+            y += ROW_H;
+            list.add(new Btn("u_r-", "-", bx, y, 18, 16));
+            list.add(new Btn("u_r+", "+", bx + 22, y, 18, 16));
+            y += ROW_H + 26;
             list.add(new Btn("u_test", "Probar sonido", SIDE_X + 4, y, SIDE_W - 8, 16));
             y += 20;
             list.add(new Btn("u_del", "Borrar audio", SIDE_X + 4, y, SIDE_W - 8, 16));
@@ -489,7 +501,7 @@ public class CinematicEditorScreen extends Screen {
             case "u_add" -> openPicker("Audio (rueda: desplazar)", CinematicPlayer.availableSounds(), sound -> {
                 selectedAudio = CinematicPlayer.addAudio(t, sound);
                 selectedSub = -1;
-                CinematicPlayer.previewSound(sound, 1.0f);
+                CinematicPlayer.previewAudio(selectedAudio);
             });
             default -> onSelectedTextButton(id);
         }
@@ -524,10 +536,15 @@ public class CinematicEditorScreen extends Screen {
             case "u_t+" -> selectedAudio = CinematicPlayer.adjustAudio(selectedAudio, "t", 0.1);
             case "u_v-" -> selectedAudio = CinematicPlayer.adjustAudio(selectedAudio, "volume", -0.1);
             case "u_v+" -> selectedAudio = CinematicPlayer.adjustAudio(selectedAudio, "volume", 0.1);
-            case "u_test" -> {
-                CinematicPlayer.AudioInfo audio = CinematicPlayer.audioInfo(selectedAudio);
-                if (audio != null) CinematicPlayer.previewSound(audio.sound(), audio.volume());
-            }
+            case "u_fi-" -> selectedAudio = CinematicPlayer.adjustAudio(selectedAudio, "fadein", -0.5);
+            case "u_fi+" -> selectedAudio = CinematicPlayer.adjustAudio(selectedAudio, "fadein", 0.5);
+            case "u_fo-" -> selectedAudio = CinematicPlayer.adjustAudio(selectedAudio, "fadeout", -0.5);
+            case "u_fo+" -> selectedAudio = CinematicPlayer.adjustAudio(selectedAudio, "fadeout", 0.5);
+            case "u_l-" -> selectedAudio = CinematicPlayer.adjustAudio(selectedAudio, "length", -1.0);
+            case "u_l+" -> selectedAudio = CinematicPlayer.adjustAudio(selectedAudio, "length", 1.0);
+            case "u_r-" -> selectedAudio = CinematicPlayer.adjustAudio(selectedAudio, "reverb", -0.1);
+            case "u_r+" -> selectedAudio = CinematicPlayer.adjustAudio(selectedAudio, "reverb", 0.1);
+            case "u_test" -> CinematicPlayer.previewAudio(selectedAudio);
             case "u_del" -> {
                 CinematicPlayer.deleteAudio(selectedAudio);
                 selectedAudio = -1;
@@ -545,7 +562,7 @@ public class CinematicEditorScreen extends Screen {
             return;
         }
         int y0 = TEXT_TOP + 16;
-        int bottom = sub != null ? y0 + 2 * ROW_H + 28 + 3 * 20 : y0 + 2 * ROW_H + 14 + 2 * 20;
+        int bottom = sub != null ? y0 + 2 * ROW_H + 28 + 3 * 20 : y0 + 6 * ROW_H + 26 + 2 * 20;
         g.fill(SIDE_X, TEXT_TOP, SIDE_X + SIDE_W, bottom, 0xB0000000);
         if (sub != null) {
             g.drawString(font, String.format(Locale.ROOT, "Subtitulo %d de %d", selectedSub + 1, CinematicPlayer.subtitleCount()),
@@ -560,7 +577,15 @@ public class CinematicEditorScreen extends Screen {
                     SIDE_X + 4, TEXT_TOP + 4, 0xFFFFB347, true);
             g.drawString(font, String.format(Locale.ROOT, "Tiempo %.2fs", audio.t()), SIDE_X + 4, y0 + 4, 0xFFFFFFFF, true);
             g.drawString(font, String.format(Locale.ROOT, "Volumen %.1f", audio.volume()), SIDE_X + 4, y0 + ROW_H + 4, 0xFFFFFFFF, true);
-            g.drawString(font, shortName(audio.sound().replace("enzoland-5-mod:", ""), 26), SIDE_X + 4, y0 + 2 * ROW_H + 2, 0xFFCCCCCC, true);
+            g.drawString(font, String.format(Locale.ROOT, "Fade in %.1fs", audio.fadeIn()), SIDE_X + 4, y0 + 2 * ROW_H + 4, 0xFFFFFFFF, true);
+            g.drawString(font, String.format(Locale.ROOT, "Fade out %.1fs", audio.fadeOut()), SIDE_X + 4, y0 + 3 * ROW_H + 4, 0xFFFFFFFF, true);
+            g.drawString(font, audio.length() > 0 ? String.format(Locale.ROOT, "Dura %.0fs", audio.length()) : "Dura: auto",
+                    SIDE_X + 4, y0 + 4 * ROW_H + 4, 0xFFFFFFFF, true);
+            g.drawString(font, String.format(Locale.ROOT, "Reverb %d%%", Math.round(audio.reverb() * 100)), SIDE_X + 4, y0 + 5 * ROW_H + 4, 0xFFFFFFFF, true);
+            g.drawString(font, shortName(audio.sound().replace("enzoland-5-mod:", ""), 26), SIDE_X + 4, y0 + 6 * ROW_H + 2, 0xFFCCCCCC, true);
+            if (audio.reverb() > 0 && !CinematicPlayer.isStreamed(audio.sound())) {
+                g.drawString(font, "Reverb: falta stream:true en sounds.json", SIDE_X + 4, y0 + 6 * ROW_H + 14, 0xFFFF8080, true);
+            }
         }
     }
 
