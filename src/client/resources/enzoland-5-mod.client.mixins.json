@@ -15,7 +15,9 @@
 		"ReyDispatcherMixin",
 		"SoundBufferLibraryMixin",
 		"MusicManagerMixin",
-		"NoVanillaAttackMixin"
+		"NoVanillaAttackMixin",
+		"SingleQuadParticleAccessor",
+		"CartDispatcherMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

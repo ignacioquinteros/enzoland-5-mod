@@ -320,6 +320,7 @@ public class Enzoland5MODClient implements ClientModInitializer {
         });
 
         com.example.client.rey.ReyClient.register();
+        com.example.client.cart.CartClient.register();
         ClientPlayNetworking.registerGlobalReceiver(PlayerActionBroadcastPayload.TYPE, (payload, context) -> {
             context.client().execute(() -> {
                 try {
@@ -438,7 +439,7 @@ public class Enzoland5MODClient implements ClientModInitializer {
                 player -> new PlayerAnimationController(player,
                         (controller, state, animSetter) -> {
                             movementControllers.put(player.getUUID(), controller);
-                            if (player.getPose() == Pose.SWIMMING) {
+                            if (player.getPose() == Pose.SWIMMING || player.isPassenger()) {
                                 return PlayState.STOP;
                             }
 
@@ -636,7 +637,8 @@ public class Enzoland5MODClient implements ClientModInitializer {
             }
 
             // --- Rotacion visual del cuerpo (yBodyRot), solo si hay input de movimiento ---
-            if (!Enzoland5CameraState.isBuildMode()) {
+            if (Minecraft.getInstance().player.isPassenger()) lockedBodyYawInitialized = false;
+            if (!Enzoland5CameraState.isBuildMode() && !Minecraft.getInstance().player.isPassenger()) {
                 if (!lockedBodyYawInitialized) {
                     lockedBodyYaw = Minecraft.getInstance().player.yBodyRot;
                     lockedBodyYawInitialized = true;

@@ -1,53 +1,42 @@
 package com.example.client;
 
+import com.example.client.mixin.SingleQuadParticleAccessor;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.core.particles.DustParticleOptions;
+import net.minecraft.client.particle.Particle;
+import net.minecraft.client.particle.SingleQuadParticle;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.Vec3;
+import org.joml.Vector3f;
 
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 
-/** La estela que deja cada golpe, siguiendo el recorrido real de la punta del arma. */
+/** El barrido de la espada de Minecraft, inclinado segun la direccion de cada golpe. */
 final class SwingTrails {
 
-    // Color y grosor de la estela
-    private static final DustParticleOptions EDGE = new DustParticleOptions(0xF4F8FF, 0.55f);
-    private static final DustParticleOptions INNER = new DustParticleOptions(0xAEB8C8, 0.4f);
-    private static final int STEPS = 5; // particulas entre cada par de puntos
+    private static final float SIZE = 1.3f; // tamano del barrido
 
-    /** {momento (0 a 1), punta x, y, z, medio de la hoja x, y, z} respecto de los pies del jugador. */
-    private static final Map<String, float[][]> PATHS = Map.ofEntries(
-            Map.entry("attack_sword_1", new float[][]{{0.25f, 0.115f, 1.659f, -0.913f, 0.317f, 1.34f, -0.391f}, {0.267f, 0.089f, 1.658f, -0.922f, 0.31f, 1.337f, -0.408f}, {0.283f, 0.056f, 1.657f, -0.931f, 0.3f, 1.334f, -0.43f}, {0.3f, 0.016f, 1.659f, -0.941f, 0.286f, 1.332f, -0.456f}, {0.317f, -0.032f, 1.661f, -0.95f, 0.268f, 1.331f, -0.485f}, {0.333f, -0.085f, 1.665f, -0.959f, 0.246f, 1.332f, -0.517f}, {0.35f, -0.145f, 1.671f, -0.964f, 0.217f, 1.335f, -0.55f}, {0.367f, -0.21f, 1.677f, -0.967f, 0.183f, 1.34f, -0.584f}, {0.383f, -0.279f, 1.685f, -0.965f, 0.144f, 1.346f, -0.616f}, {0.4f, -0.35f, 1.693f, -0.957f, 0.1f, 1.354f, -0.644f}, {0.417f, -0.422f, 1.702f, -0.943f, 0.052f, 1.363f, -0.669f}, {0.433f, -0.493f, 1.71f, -0.923f, 0.003f, 1.372f, -0.688f}, {0.45f, -0.561f, 1.717f, -0.898f, -0.047f, 1.38f, -0.701f}, {0.467f, -0.623f, 1.724f, -0.869f, -0.096f, 1.389f, -0.71f}, {0.483f, -0.678f, 1.728f, -0.838f, -0.141f, 1.395f, -0.714f}, {0.5f, -0.725f, 1.732f, -0.807f, -0.18f, 1.4f, -0.715f}, {0.517f, -0.778f, 1.734f, -0.763f, -0.225f, 1.406f, -0.709f}, {0.533f, -0.82f, 1.732f, -0.719f, -0.263f, 1.408f, -0.699f}, {0.55f, -0.854f, 1.729f, -0.677f, -0.294f, 1.409f, -0.688f}, {0.567f, -0.879f, 1.723f, -0.638f, -0.319f, 1.407f, -0.678f}, {0.583f, -0.898f, 1.717f, -0.604f, -0.338f, 1.404f, -0.668f}, {0.6f, -0.911f, 1.71f, -0.575f, -0.353f, 1.4f, -0.659f}, {0.617f, -0.921f, 1.705f, -0.551f, -0.364f, 1.396f, -0.652f}}),
-            Map.entry("attack_sword_2", new float[][]{{0.333f, -0.571f, 1.929f, -0.712f, -0.093f, 1.498f, -0.693f}, {0.35f, -0.563f, 1.905f, -0.761f, -0.071f, 1.491f, -0.713f}, {0.367f, -0.549f, 1.881f, -0.813f, -0.047f, 1.484f, -0.732f}, {0.383f, -0.528f, 1.857f, -0.866f, -0.019f, 1.479f, -0.75f}, {0.4f, -0.501f, 1.836f, -0.92f, 0.011f, 1.476f, -0.766f}, {0.417f, -0.467f, 1.816f, -0.972f, 0.044f, 1.473f, -0.781f}, {0.433f, -0.428f, 1.798f, -1.023f, 0.078f, 1.472f, -0.792f}, {0.45f, -0.382f, 1.783f, -1.07f, 0.114f, 1.472f, -0.801f}, {0.467f, -0.331f, 1.77f, -1.114f, 0.151f, 1.472f, -0.807f}, {0.483f, -0.277f, 1.76f, -1.153f, 0.188f, 1.474f, -0.81f}, {0.5f, -0.218f, 1.752f, -1.187f, 0.225f, 1.475f, -0.81f}, {0.517f, -0.144f, 1.742f, -1.228f, 0.271f, 1.477f, -0.811f}, {0.533f, -0.059f, 1.735f, -1.263f, 0.32f, 1.478f, -0.809f}, {0.55f, 0.033f, 1.731f, -1.292f, 0.371f, 1.481f, -0.803f}, {0.567f, 0.128f, 1.729f, -1.312f, 0.421f, 1.483f, -0.793f}, {0.583f, 0.222f, 1.73f, -1.322f, 0.47f, 1.486f, -0.779f}, {0.6f, 0.311f, 1.731f, -1.324f, 0.514f, 1.488f, -0.763f}, {0.617f, 0.391f, 1.733f, -1.319f, 0.553f, 1.49f, -0.744f}, {0.633f, 0.457f, 1.736f, -1.31f, 0.585f, 1.493f, -0.726f}, {0.65f, 0.507f, 1.738f, -1.299f, 0.608f, 1.495f, -0.711f}, {0.667f, 0.538f, 1.741f, -1.289f, 0.621f, 1.498f, -0.698f}}),
-            Map.entry("attack_sword_3", new float[][]{{0.45f, -1.308f, 0.423f, -0.32f, -0.701f, 0.629f, -0.385f}, {0.467f, -1.317f, 0.58f, -0.556f, -0.69f, 0.727f, -0.521f}, {0.483f, -1.252f, 0.805f, -0.864f, -0.632f, 0.867f, -0.698f}, {0.5f, -1.111f, 0.986f, -1.146f, -0.534f, 0.986f, -0.857f}, {0.517f, -0.928f, 1.073f, -1.394f, -0.421f, 1.053f, -0.997f}, {0.533f, -0.696f, 1.116f, -1.622f, -0.284f, 1.094f, -1.127f}, {0.55f, -0.427f, 1.153f, -1.794f, -0.125f, 1.128f, -1.225f}, {0.567f, -0.155f, 1.2f, -1.89f, 0.043f, 1.164f, -1.277f}, {0.583f, 0.114f, 1.249f, -1.928f, 0.212f, 1.197f, -1.293f}, {0.6f, 0.403f, 1.287f, -1.923f, 0.391f, 1.225f, -1.282f}, {0.617f, 0.775f, 1.311f, -1.85f, 0.618f, 1.243f, -1.229f}, {0.633f, 1.156f, 1.337f, -1.677f, 0.852f, 1.264f, -1.113f}, {0.65f, 1.406f, 1.366f, -1.495f, 1.007f, 1.287f, -0.995f}, {0.667f, 1.485f, 1.383f, -1.43f, 1.058f, 1.299f, -0.955f}}),
-            Map.entry("attack_axe_1", new float[][]{{0.317f, 1.083f, 2.639f, 0.308f, 0.875f, 2.306f, 0.312f}, {0.333f, 1.08f, 2.648f, 0.077f, 0.876f, 2.317f, 0.133f}, {0.35f, 1.053f, 2.63f, -0.208f, 0.86f, 2.308f, -0.09f}, {0.367f, 0.996f, 2.571f, -0.515f, 0.822f, 2.269f, -0.333f}, {0.383f, 0.891f, 2.469f, -0.829f, 0.746f, 2.198f, -0.584f}, {0.4f, 0.749f, 2.32f, -1.121f, 0.64f, 2.091f, -0.82f}, {0.417f, 0.619f, 2.134f, -1.36f, 0.541f, 1.955f, -1.019f}, {0.433f, 0.562f, 1.989f, -1.5f, 0.5f, 1.839f, -1.142f}, {0.45f, 0.605f, 1.846f, -1.592f, 0.528f, 1.72f, -1.228f}, {0.467f, 0.525f, 1.722f, -1.693f, 0.464f, 1.623f, -1.317f}, {0.483f, 0.427f, 1.634f, -1.77f, 0.387f, 1.556f, -1.386f}, {0.5f, 0.351f, 1.587f, -1.819f, 0.327f, 1.518f, -1.433f}}),
-            Map.entry("attack_axe_2", new float[][]{{0.317f, -1.39f, 0.855f, -0.273f, -1.008f, 0.941f, -0.305f}, {0.333f, -1.389f, 0.867f, -0.435f, -1.006f, 0.952f, -0.425f}, {0.35f, -1.363f, 0.887f, -0.638f, -0.984f, 0.971f, -0.577f}, {0.367f, -1.3f, 0.919f, -0.868f, -0.934f, 0.999f, -0.747f}, {0.383f, -1.191f, 0.964f, -1.103f, -0.85f, 1.037f, -0.922f}, {0.4f, -1.038f, 1.022f, -1.326f, -0.731f, 1.085f, -1.088f}, {0.417f, -0.847f, 1.091f, -1.517f, -0.585f, 1.141f, -1.229f}, {0.433f, -0.636f, 1.166f, -1.665f, -0.423f, 1.202f, -1.337f}, {0.45f, -0.42f, 1.243f, -1.768f, -0.258f, 1.264f, -1.411f}, {0.467f, -0.219f, 1.316f, -1.829f, -0.104f, 1.322f, -1.453f}, {0.483f, -0.05f, 1.377f, -1.855f, 0.024f, 1.371f, -1.469f}, {0.5f, 0.075f, 1.421f, -1.861f, 0.119f, 1.406f, -1.47f}, {0.517f, 0.136f, 1.437f, -1.858f, 0.165f, 1.419f, -1.467f}}),
-            Map.entry("attack_axe_3", new float[][]{{0.433f, 0.684f, 3.015f, 0.553f, 0.575f, 2.65f, 0.454f}, {0.45f, 0.69f, 3.089f, 0.07f, 0.585f, 2.711f, 0.08f}, {0.467f, 0.662f, 3.026f, -0.491f, 0.57f, 2.667f, -0.36f}, {0.483f, 0.601f, 2.821f, -1.012f, 0.53f, 2.513f, -0.778f}, {0.5f, 0.525f, 2.534f, -1.425f, 0.477f, 2.293f, -1.119f}, {0.517f, 0.469f, 2.316f, -1.662f, 0.437f, 2.117f, -1.325f}, {0.533f, 0.391f, 1.999f, -1.918f, 0.378f, 1.868f, -1.548f}, {0.55f, 0.278f, 1.547f, -2.144f, 0.29f, 1.512f, -1.752f}, {0.567f, 0.184f, 1.165f, -2.24f, 0.21f, 1.183f, -1.848f}, {0.583f, 0.158f, 0.902f, -2.242f, 0.184f, 0.94f, -1.852f}, {0.6f, 0.173f, 0.766f, -2.203f, 0.195f, 0.801f, -1.812f}}),
-            Map.entry("attack_spear_1", new float[][]{{0.35f, 0.452f, 1.006f, -1.216f, 0.468f, 0.998f, -0.748f}, {0.367f, 0.44f, 1.007f, -1.26f, 0.457f, 1.001f, -0.792f}, {0.383f, 0.427f, 1.01f, -1.319f, 0.446f, 1.005f, -0.851f}, {0.4f, 0.414f, 1.019f, -1.385f, 0.432f, 1.014f, -0.917f}, {0.417f, 0.393f, 1.03f, -1.458f, 0.414f, 1.026f, -0.989f}, {0.433f, 0.371f, 1.042f, -1.534f, 0.393f, 1.039f, -1.066f}, {0.45f, 0.354f, 1.054f, -1.608f, 0.375f, 1.051f, -1.14f}, {0.467f, 0.339f, 1.065f, -1.679f, 0.36f, 1.063f, -1.21f}, {0.483f, 0.32f, 1.075f, -1.747f, 0.341f, 1.073f, -1.279f}, {0.5f, 0.301f, 1.083f, -1.806f, 0.323f, 1.082f, -1.337f}, {0.517f, 0.289f, 1.089f, -1.854f, 0.312f, 1.089f, -1.386f}, {0.533f, 0.281f, 1.095f, -1.894f, 0.304f, 1.095f, -1.426f}, {0.55f, 0.275f, 1.1f, -1.923f, 0.299f, 1.1f, -1.455f}}),
-            Map.entry("attack_spear_2", new float[][]{{0.333f, -1.251f, 1.123f, -1.05f, -0.813f, 1.123f, -0.883f}, {0.35f, -1.158f, 1.13f, -1.189f, -0.739f, 1.13f, -0.978f}, {0.367f, -1.005f, 1.142f, -1.364f, -0.62f, 1.142f, -1.097f}, {0.383f, -0.793f, 1.159f, -1.542f, -0.458f, 1.159f, -1.214f}, {0.4f, -0.566f, 1.175f, -1.679f, -0.287f, 1.175f, -1.303f}, {0.417f, -0.333f, 1.189f, -1.778f, -0.112f, 1.189f, -1.365f}, {0.433f, -0.095f, 1.201f, -1.844f, 0.065f, 1.201f, -1.403f}, {0.45f, 0.1f, 1.212f, -1.872f, 0.209f, 1.212f, -1.416f}, {0.467f, 0.198f, 1.221f, -1.875f, 0.283f, 1.22f, -1.414f}, {0.483f, 0.245f, 1.224f, -1.873f, 0.318f, 1.223f, -1.41f}, {0.5f, 0.339f, 1.222f, -1.875f, 0.384f, 1.222f, -1.408f}, {0.517f, 0.542f, 1.218f, -1.869f, 0.522f, 1.22f, -1.401f}, {0.533f, 0.791f, 1.217f, -1.829f, 0.691f, 1.219f, -1.371f}, {0.55f, 0.999f, 1.221f, -1.764f, 0.833f, 1.221f, -1.325f}, {0.567f, 1.138f, 1.222f, -1.7f, 0.93f, 1.221f, -1.28f}, {0.583f, 1.241f, 1.22f, -1.642f, 1.004f, 1.22f, -1.238f}}),
-            Map.entry("attack_spear_3", new float[][]{{0.45f, 0.47f, 0.955f, -1.086f, 0.489f, 0.944f, -0.618f}, {0.467f, 0.453f, 0.955f, -1.226f, 0.476f, 0.947f, -0.757f}, {0.483f, 0.432f, 0.958f, -1.409f, 0.457f, 0.954f, -0.941f}, {0.5f, 0.432f, 0.979f, -1.597f, 0.449f, 0.973f, -1.129f}, {0.517f, 0.436f, 1.009f, -1.791f, 0.441f, 1.001f, -1.323f}, {0.533f, 0.395f, 1.033f, -1.99f, 0.401f, 1.028f, -1.522f}, {0.55f, 0.326f, 1.052f, -2.151f, 0.34f, 1.051f, -1.682f}, {0.567f, 0.283f, 1.072f, -2.256f, 0.299f, 1.072f, -1.788f}, {0.583f, 0.261f, 1.09f, -2.325f, 0.276f, 1.09f, -1.857f}}),
-            Map.entry("attack_mace_1", new float[][]{{0.383f, -0.501f, 1.021f, 0.746f, -0.174f, 1.224f, 0.605f}, {0.4f, -0.325f, 1.15f, 0.902f, -0.032f, 1.311f, 0.664f}, {0.417f, -0.061f, 1.321f, 1.002f, 0.158f, 1.421f, 0.67f}, {0.433f, 0.26f, 1.524f, 0.984f, 0.37f, 1.546f, 0.589f}, {0.45f, 0.573f, 1.738f, 0.809f, 0.555f, 1.671f, 0.405f}, {0.467f, 0.796f, 1.937f, 0.488f, 0.661f, 1.778f, 0.135f}, {0.483f, 0.87f, 2.092f, 0.08f, 0.657f, 1.848f, -0.171f}, {0.5f, 0.782f, 2.182f, -0.33f, 0.547f, 1.871f, -0.458f}, {0.517f, 0.573f, 2.203f, -0.669f, 0.367f, 1.849f, -0.678f}, {0.533f, 0.312f, 2.167f, -0.9f, 0.166f, 1.793f, -0.817f}, {0.55f, 0.068f, 2.101f, -1.028f, -0.011f, 1.724f, -0.886f}, {0.567f, -0.083f, 2.046f, -1.078f, -0.116f, 1.674f, -0.909f}}),
-            Map.entry("attack_mace_2", new float[][]{{0.183f, 0.252f, 2.274f, -0.633f, 0.096f, 1.9f, -0.568f}, {0.2f, 0.318f, 2.273f, -0.594f, 0.137f, 1.909f, -0.543f}, {0.217f, 0.384f, 2.266f, -0.557f, 0.179f, 1.913f, -0.519f}, {0.233f, 0.449f, 2.254f, -0.522f, 0.221f, 1.913f, -0.496f}, {0.25f, 0.511f, 2.236f, -0.488f, 0.263f, 1.909f, -0.475f}, {0.267f, 0.569f, 2.215f, -0.453f, 0.304f, 1.902f, -0.454f}, {0.283f, 0.623f, 2.193f, -0.418f, 0.342f, 1.894f, -0.433f}, {0.3f, 0.67f, 2.17f, -0.38f, 0.378f, 1.884f, -0.411f}, {0.317f, 0.71f, 2.15f, -0.34f, 0.411f, 1.874f, -0.389f}, {0.333f, 0.743f, 2.132f, -0.297f, 0.439f, 1.865f, -0.365f}, {0.35f, 0.775f, 2.116f, -0.232f, 0.473f, 1.856f, -0.33f}, {0.367f, 0.8f, 2.101f, -0.141f, 0.51f, 1.847f, -0.282f}, {0.383f, 0.805f, 2.093f, -0.037f, 0.541f, 1.841f, -0.224f}, {0.4f, 0.786f, 2.093f, 0.07f, 0.562f, 1.838f, -0.16f}, {0.417f, 0.741f, 2.101f, 0.17f, 0.57f, 1.838f, -0.095f}, {0.433f, 0.675f, 2.116f, 0.251f, 0.566f, 1.842f, -0.034f}, {0.45f, 0.597f, 2.137f, 0.307f, 0.553f, 1.848f, 0.02f}, {0.467f, 0.519f, 2.161f, 0.336f, 0.534f, 1.855f, 0.063f}, {0.483f, 0.45f, 2.186f, 0.342f, 0.514f, 1.862f, 0.098f}, {0.5f, 0.396f, 2.208f, 0.331f, 0.495f, 1.869f, 0.123f}, {0.517f, 0.358f, 2.227f, 0.311f, 0.48f, 1.873f, 0.143f}, {0.533f, 0.334f, 2.24f, 0.289f, 0.467f, 1.875f, 0.157f}}),
-            Map.entry("attack_mace_3", new float[][]{{0.45f, -0.234f, 1.375f, 0.901f, 0.009f, 1.577f, 0.639f}, {0.467f, -0.136f, 1.527f, 0.942f, 0.081f, 1.674f, 0.627f}, {0.483f, 0.003f, 1.727f, 0.935f, 0.177f, 1.793f, 0.569f}, {0.5f, 0.167f, 1.959f, 0.832f, 0.282f, 1.919f, 0.441f}, {0.517f, 0.323f, 2.181f, 0.602f, 0.375f, 2.022f, 0.228f}, {0.533f, 0.436f, 2.34f, 0.25f, 0.432f, 2.069f, -0.059f}, {0.55f, 0.479f, 2.39f, -0.181f, 0.438f, 2.033f, -0.38f}, {0.567f, 0.447f, 2.313f, -0.619f, 0.396f, 1.912f, -0.687f}, {0.583f, 0.362f, 2.132f, -0.995f, 0.323f, 1.728f, -0.936f}, {0.6f, 0.255f, 1.9f, -1.269f, 0.242f, 1.524f, -1.107f}, {0.617f, 0.16f, 1.681f, -1.436f, 0.174f, 1.344f, -1.204f}, {0.633f, 0.12f, 1.58f, -1.494f, 0.146f, 1.264f, -1.235f}}));
+    /** {momento (0 a 1), posicion x, y, z, direccion x, y, z} respecto de los pies del jugador. */
+    private static final Map<String, float[]> SWINGS = Map.ofEntries(
+            Map.entry("attack_sword_1", new float[]{0.433f, -0.223f, 1.525f, -0.795f, -0.529f, 0.067f, 0.005f}),
+            Map.entry("attack_sword_2", new float[]{0.567f, 0.288f, 1.595f, -1.029f, 0.585f, 0.002f, -0.012f}),
+            Map.entry("attack_sword_3", new float[]{0.633f, 0.99f, 1.297f, -1.369f, 1.521f, 0.202f, 0.279f}),
+            Map.entry("attack_axe_1", new float[]{0.55f, -0.72f, 1.19f, -1.305f, -1.155f, -2.054f, -0.052f}),
+            Map.entry("attack_axe_2", new float[]{0.417f, -0.718f, 1.141f, -1.358f, 1.277f, 0.5f, -1.232f}),
+            Map.entry("attack_axe_3", new float[]{0.483f, 0.558f, 2.673f, -0.867f, -0.378f, -1.45f, -2.925f}),
+            Map.entry("attack_spear_2", new float[]{0.4f, -0.426f, 1.175f, -1.491f, 1.365f, 0.105f, -0.764f}),
+            Map.entry("attack_mace_1", new float[]{0.483f, 0.748f, 1.952f, -0.064f, 0.056f, 0.591f, -1.747f}),
+            Map.entry("attack_mace_2", new float[]{0.4f, 0.658f, 1.947f, -0.061f, -0.053f, 0.009f, 0.57f}),
+            Map.entry("attack_mace_3", new float[]{0.567f, 0.418f, 2.084f, -0.658f, 0.011f, -0.428f, -2.097f}));
 
-    private static final class Swing {
-        final float[][] path;
-        final long start;
-        final float speed;
-        int next = 1;
+    private record Pending(float[] data, float speed, long start) {}
 
-        Swing(float[][] path, float speed) {
-            this.path = path;
-            this.speed = speed;
-            this.start = System.currentTimeMillis();
-        }
-    }
-
-    private static final Map<UUID, Swing> swings = new HashMap<>();
+    private static final Map<UUID, Pending> pending = new HashMap<>();
 
     private SwingTrails() {}
 
@@ -56,45 +45,50 @@ final class SwingTrails {
     }
 
     static void start(UUID uuid, String animation, float speed) {
-        float[][] path = PATHS.get(animation);
-        if (path == null) swings.remove(uuid);
-        else swings.put(uuid, new Swing(path, speed));
+        float[] data = SWINGS.get(animation);
+        if (data == null) pending.remove(uuid);
+        else pending.put(uuid, new Pending(data, speed, System.currentTimeMillis()));
     }
 
     private static void tick(Minecraft client) {
         ClientLevel level = client.level;
         if (level == null) {
-            swings.clear();
+            pending.clear();
             return;
         }
         long now = System.currentTimeMillis();
-        swings.entrySet().removeIf(entry -> {
-            Swing swing = entry.getValue();
+        pending.entrySet().removeIf(entry -> {
+            Pending swing = entry.getValue();
+            if ((now - swing.start()) / 1000f * swing.speed() < swing.data()[0]) return false;
             Player player = level.getPlayerByUUID(entry.getKey());
-            if (player == null) return true;
-            float time = (now - swing.start) / 1000f * swing.speed;
-            while (swing.next < swing.path.length && swing.path[swing.next][0] <= time) {
-                draw(level, player, swing.path[swing.next - 1], swing.path[swing.next]);
-                swing.next++;
-            }
-            return swing.next >= swing.path.length;
+            if (player != null) sweep(client, player, swing.data());
+            return true;
         });
     }
 
-    private static void draw(ClientLevel level, Player player, float[] from, float[] to) {
+    private static void sweep(Minecraft client, Player player, float[] d) {
         double yaw = Math.toRadians(player.yBodyRot);
         Vec3 forward = new Vec3(-Math.sin(yaw), 0, Math.cos(yaw));
         Vec3 right = new Vec3(-Math.cos(yaw), 0, -Math.sin(yaw));
-        for (int i = 0; i < STEPS; i++) {
-            float f = i / (float) STEPS;
-            for (int part = 0; part < 2; part++) {
-                int o = 1 + part * 3;
-                double x = from[o] + (to[o] - from[o]) * f;
-                double y = from[o + 1] + (to[o + 1] - from[o + 1]) * f;
-                double z = from[o + 2] + (to[o + 2] - from[o + 2]) * f;
-                Vec3 point = player.position().add(right.scale(x)).add(forward.scale(-z)).add(0, y, 0);
-                level.addParticle(part == 0 ? EDGE : INNER, point.x, point.y, point.z, 0, 0, 0);
-            }
-        }
+        Vec3 point = player.position().add(right.scale(d[1])).add(forward.scale(-d[3])).add(0, d[2], 0);
+        Vec3 direction = right.scale(d[4]).add(forward.scale(-d[6])).add(0, d[5], 0);
+
+        Particle particle = client.particleEngine.createParticle(ParticleTypes.SWEEP_ATTACK,
+                point.x, point.y, point.z, 0, 0, 0);
+        if (!(particle instanceof SingleQuadParticle quad)) return;
+        quad.scale(SIZE);
+
+        // Angulo del golpe tal como se ve desde la camara
+        Camera camera = client.gameRenderer.getMainCamera();
+        Vector3f camRight = camera.rotation().transform(new Vector3f(1, 0, 0));
+        Vector3f camUp = camera.rotation().transform(new Vector3f(0, 1, 0));
+        Vector3f dir = new Vector3f((float) direction.x, (float) direction.y, (float) direction.z);
+        float roll = (float) Math.atan2(dir.dot(camUp), dir.dot(camRight));
+        if (roll > Math.PI / 2) roll -= (float) Math.PI;      // que nunca quede patas arriba
+        if (roll < -Math.PI / 2) roll += (float) Math.PI;
+
+        SingleQuadParticleAccessor accessor = (SingleQuadParticleAccessor) quad;
+        accessor.enzoland5$setRoll(roll);
+        accessor.enzoland5$setOldRoll(roll);
     }
 }
