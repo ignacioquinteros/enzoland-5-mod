@@ -28,6 +28,12 @@ public class CartRenderer<R extends LivingEntityRenderState & GeoRenderState>
         renderState.addGeckolibData(CartAnimatable.ANIMATION, info == null ? "idle" : info.animation());
     }
 
+    /** Sin etiqueta: debajo hay un soporte de armadura y saldria su nombre. */
+    @Override
+    public boolean shouldShowName(ArmorStand entity, double distToCameraSq) {
+        return false;
+    }
+
     /** La carreta es mucho mas grande que el soporte: sin esto desaparece al mirar de costado. */
     @Override
     protected AABB getBoundingBoxForCulling(ArmorStand entity) {
