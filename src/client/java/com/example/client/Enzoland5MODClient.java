@@ -601,7 +601,7 @@ public class Enzoland5MODClient implements ClientModInitializer {
             boolean inDialogue = DialogueHud.isActive(); // durante un dialogo no hay dash, parry, ataques ni F
 
             boolean isMovingNow = Minecraft.getInstance().player.walkAnimation.speed() > MOVEMENT_THRESHOLD;
-            Enzoland5CameraState.updateMovementZoom(isMovingNow);
+            Enzoland5CameraState.updateMovementZoom(isMovingNow, Minecraft.getInstance().player.isPassenger());
 
             // --- Dash, parry, combo y lock-on ---
             CombatClient.tick(localUuid, inDialogue);

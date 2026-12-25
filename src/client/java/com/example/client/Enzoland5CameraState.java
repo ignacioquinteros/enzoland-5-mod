@@ -17,6 +17,8 @@ public class Enzoland5CameraState {
     private static float movementZoom = 0f;
     private static final float MAX_MOVEMENT_ZOOM = 0.3f; // placeholder, cuanto se "acerca" al moverse
     private static final float MOVEMENT_ZOOM_LERP_SPEED = 0.05f; // que tan rapido llega al maximo
+    private static final float RIDING_ZOOM = 0.7f; // zoom al ir en carreta
+
 
     private static long cameraFreezeUntilMs = 0;
     private static double frozenYaw;
@@ -71,8 +73,8 @@ public class Enzoland5CameraState {
         return SHOULDER_OFFSET;
     }
 
-    public static void updateMovementZoom(boolean isMoving) {
-        float target = isMoving ? MAX_MOVEMENT_ZOOM : 0f;
+    public static void updateMovementZoom(boolean isMoving, boolean isRiding) {
+        float target = isRiding ? RIDING_ZOOM : isMoving ? MAX_MOVEMENT_ZOOM : 0f;
         movementZoom += (target - movementZoom) * MOVEMENT_ZOOM_LERP_SPEED;
     }
 
