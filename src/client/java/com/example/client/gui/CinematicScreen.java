@@ -58,6 +58,9 @@ public class CinematicScreen extends Screen {
             }
         }
 
+        int flash = CinematicPlayer.flashArgb();
+        if ((flash >>> 24) != 0) g.fill(0, 0, width, height, flash); // destello de los efectos
+
         DialogueHud.render(g); // los subtitulos de la escena
 
         int alpha = (int) (Math.max(0f, Math.min(1f, CinematicPlayer.cameraFade())) * 255);

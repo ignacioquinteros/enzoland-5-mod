@@ -32,7 +32,7 @@ public class CinematicEditorScreen extends Screen {
     private static final int LANE_H = 15;          // alto de cada fila de bloques
     private static final int MAX_LANES = 4;        // filas de audio (los que se pisan se apilan)
     private static final int TEXT_TOP = 78;        // donde empieza el panel de subtitulos y audio
-    private static final String[] MODE_NAMES = {"camara", "actores", "texto y sonido"};
+    private static final String[] MODE_NAMES = {"camara", "actores", "texto y sonido", "efectos"};
     private static final int TL_MARGIN = 100;    // espacio a los lados de la barra de tiempo
     private static final int SIDE_X = 6;         // panel izquierdo (claves de camara)
     private static final int SIDE_W = 170;
@@ -59,7 +59,9 @@ public class CinematicEditorScreen extends Screen {
     private int animScroll = 0;
     private int actorTab = 0;       // 0 = Actor, 1 = Pose
     private int poseBoneIndex = 0;
-    private int timelineMode = 0;   // 0 = camara, 1 = actores, 2 = texto y sonido
+    private int timelineMode = 0;   // 0 = camara, 1 = actores, 2 = texto y sonido, 3 = efectos
+    private int selectedFx = -1;
+    private boolean fxPlacing = false;
     private int selectedSub = -1;
     private int selectedAudio = -1;
     // zona visible de la linea de texto y sonido (zoom con la rueda)
@@ -257,6 +259,8 @@ public class CinematicEditorScreen extends Screen {
                     list.add(new Btn("e_pick", "Elegir pixeles de los ojos", ax + 4, py, SIDE_W - 8, 16));
                 }
             }
+        } else if (timelineMode == 3) {
+            fxButtons(list);
         } else {
             textButtons(list);
         }
@@ -292,7 +296,7 @@ public class CinematicEditorScreen extends Screen {
                 selectedKey = -1;
                 toast("Grabacion deshecha");
             }
-            case "mode" -> timelineMode = (timelineMode + 1) % 3;
+            case "mode" -> timelineMode = (timelineMode + 1) % 4;
             case "save" -> {
                 String error = CinematicPlayer.save();
                 toast(error == null ? "Guardado: " + CinematicPlayer.currentId() + ".json" : "Error al guardar: " + error);
@@ -303,6 +307,7 @@ public class CinematicEditorScreen extends Screen {
             case "addkey" -> selectedKey = CinematicPlayer.addCameraKey(CinematicPlayer.timeSeconds());
             default -> {
                 if (id.startsWith("e_")) onEyeButton(id);
+                else if (id.startsWith("f_")) onFxButton(id);
                 else if (id.startsWith("s_") || id.startsWith("u_")) onTextButton(id);
                 else if (id.startsWith("p_") || id.startsWith("tab_")) onPoseButton(id);
                 else if (id.startsWith("an:") || id.equals("an_cancel")) onPickerButton(id);
@@ -675,6 +680,8 @@ public class CinematicEditorScreen extends Screen {
             if (hasSelection()) renderKeyPanel(g);
         } else if (timelineMode == 1) {
             renderActorPanel(g);
+        } else if (timelineMode == 3) {
+            renderFxPanel(g);
         } else {
             renderTextPanel(g);
         }
@@ -696,6 +703,10 @@ public class CinematicEditorScreen extends Screen {
 
         if (timelineMode == 1 && placing && selectedActor != null) {
             String hint = String.format(Locale.ROOT, "Clic en el piso para colocar a %s en t=%.1fs", selectedActor, CinematicPlayer.timeSeconds());
+            g.drawString(font, hint, (width - font.width(hint)) / 2, 30, 0xFF9FE870, true);
+        }
+        if (timelineMode == 3 && fxPlacing && selectedFx >= 0) {
+            String hint = "Clic en el piso para colocar el efecto";
             g.drawString(font, hint, (width - font.width(hint)) / 2, 30, 0xFF9FE870, true);
         }
         if (System.currentTimeMillis() < toastUntil) {
@@ -812,7 +823,7 @@ public class CinematicEditorScreen extends Screen {
 
     private int tlX0() { return TL_MARGIN; }
     private int tlX1() { return width - TL_MARGIN; }
-    private int panelH() { return timelineMode == 1 ? PANEL_H_ACTORS : (timelineMode == 2 ? PANEL_H_TEXT : PANEL_H_CAMERA); }
+    private int panelH() { return (timelineMode == 1 || timelineMode == 3) ? PANEL_H_ACTORS : (timelineMode == 2 ? PANEL_H_TEXT : PANEL_H_CAMERA); }
     private int tlY() { return height - panelH() + 22; }
 
     private int laneY(int row) { return textRulerY() + 18 + row * (LANE_H + 2); }
@@ -821,7 +832,7 @@ public class CinematicEditorScreen extends Screen {
     private int lanesBottomFor() {
         return switch (timelineMode) {
             case 0 -> laneY(1) + LANE_H;
-            case 1 -> laneY(3) + LANE_H;
+            case 1, 3 -> laneY(3) + LANE_H;
             default -> lanesBottom();
         };
     }
@@ -837,11 +848,13 @@ public class CinematicEditorScreen extends Screen {
         int top = height - panelH();
         g.fill(0, top, width, height, 0xB0000000);
 
-        String help = timelineMode == 2
+        String help = timelineMode == 3
+                ? "Arrastra un efecto para moverlo | arrastra sus bordes para cambiar su duracion | Supr = borrar | rueda = zoom | T = cambiar de linea"
+                : timelineMode == 2
                 ? "Rueda = zoom | Mayus + rueda = mover la vista | arrastrar un bloque = mover | arrastrar sus bordes = recortar | X = cortar | Supr = borrar"
                 : (timelineMode == 1 ? "Arrastra las claves para moverlas en el tiempo | Supr = borrar la clave elegida | rueda sobre la linea = zoom | T = cambiar de linea"
                 : "Arrastra las claves de camara para moverlas | Supr = borrar | rueda sobre la linea = zoom | T = cambiar de linea");
-        if (timelineMode != 2 && !CinematicPlayer.isFreeCam()) help = "Vista de escena: asi se ve la cinematica final | " + help;
+        if (timelineMode < 2 && !CinematicPlayer.isFreeCam()) help = "Vista de escena: asi se ve la cinematica final | " + help;
         g.drawString(font, help, 6, top - 12, 0xFFCCCCCC, true);
 
         clampView();
@@ -854,6 +867,7 @@ public class CinematicEditorScreen extends Screen {
         renderRuler(g, bottom);
         if (timelineMode == 0) renderCameraLanes(g);
         else if (timelineMode == 1) renderActorLanes(g);
+        else if (timelineMode == 3) renderFxLanes(g);
         else renderTextLanes(g);
 
         int ry = textRulerY();
@@ -1277,6 +1291,223 @@ public class CinematicEditorScreen extends Screen {
         wasRecording = rec;
     }
 
+    // ------------------------------------------------------------ efectos
+    private static final int FX_ROW = 18;
+
+    private static String fxKindLabel(String kind) {
+        return switch (kind) {
+            case "flash" -> "Destello";
+            case "shake" -> "Sacudida";
+            default -> "Particulas";
+        };
+    }
+
+    private static int fxColor(String kind) {
+        return switch (kind) {
+            case "flash" -> 0xFFE6E6A0;
+            case "shake" -> 0xFFFF6B6B;
+            default -> 0xFFFF9F5A;
+        };
+    }
+
+    /** Filas del panel de efectos: {id, texto, tipo} con tipo "n" (- y +) o "c" (< y >). */
+    private List<String[]> fxRows(CinematicPlayer.FxInfo f) {
+        List<String[]> rows = new ArrayList<>();
+        rows.add(new String[]{"t", String.format(Locale.ROOT, "Tiempo %.2fs", f.t()), "n"});
+        rows.add(new String[]{"d", String.format(Locale.ROOT, "Duracion %.2fs", f.duration()), "n"});
+        rows.add(new String[]{"kind", fxKindLabel(f.kind()), "c"});
+        if (f.kind().equals("particles")) {
+            rows.add(new String[]{"shape", "Forma: " + f.shape(), "c"});
+            rows.add(new String[]{"particle", "Part.: " + f.particle(), "c"});
+            if (f.particle().equals("dust")) {
+                rows.add(new String[]{"color", "Color", "c"});
+                rows.add(new String[]{"size", String.format(Locale.ROOT, "Tamano %.2f", f.size()), "n"});
+            }
+            rows.add(new String[]{"radius", String.format(Locale.ROOT, "Radio %.2f", f.radius()), "n"});
+            rows.add(new String[]{"height", String.format(Locale.ROOT, "Altura %.2f", f.height()), "n"});
+            rows.add(new String[]{"rate", String.format(Locale.ROOT, "Cant. %.0f/s", f.rate()), "n"});
+            rows.add(new String[]{"speed", String.format(Locale.ROOT, "Veloc. %.1f", f.speed()), "n"});
+            rows.add(new String[]{"actor", "Actor: " + (f.actor() == null ? "ninguno" : f.actor()), "c"});
+            if (f.actor() != null) rows.add(new String[]{"bone", "Hueso: " + (f.bone() == null ? "ninguno" : f.bone()), "c"});
+        } else if (f.kind().equals("flash")) {
+            rows.add(new String[]{"color", "Color", "c"});
+            rows.add(new String[]{"intensity", String.format(Locale.ROOT, "Intens. %.2f", f.intensity()), "n"});
+        } else {
+            rows.add(new String[]{"intensity", String.format(Locale.ROOT, "Fuerza %.2f", f.intensity()), "n"});
+        }
+        return rows;
+    }
+
+    private void fxButtons(List<Btn> list) {
+        list.add(new Btn("f_add", "+ Efecto aqui", SIDE_X, 30, SIDE_W, BTN_H));
+        CinematicPlayer.FxInfo f = selectedFx >= 0 ? CinematicPlayer.fxInfo(selectedFx) : null;
+        if (f == null) return;
+        int bx = SIDE_X + 96;
+        int y = TEXT_TOP + 16;
+        for (String[] row : fxRows(f)) {
+            boolean number = row[2].equals("n");
+            list.add(new Btn("f_" + row[0] + (number ? "-" : "<"), number ? "-" : "<", bx, y, 18, 16));
+            list.add(new Btn("f_" + row[0] + (number ? "+" : ">"), number ? "+" : ">", bx + 22, y, 18, 16));
+            y += FX_ROW;
+        }
+        y += 4;
+        if (f.kind().equals("particles")) {
+            list.add(new Btn("f_place", fxPlacing ? "Haz clic en el piso..." : "Colocar en el piso (clic)", SIDE_X + 4, y, SIDE_W - 8, 16));
+            y += 20;
+        }
+        list.add(new Btn("f_test", "Probar efecto", SIDE_X + 4, y, SIDE_W - 8, 16));
+        y += 20;
+        list.add(new Btn("f_del", "Borrar efecto", SIDE_X + 4, y, SIDE_W - 8, 16));
+    }
+
+    private void renderFxPanel(GuiGraphics g) {
+        CinematicPlayer.FxInfo f = selectedFx >= 0 ? CinematicPlayer.fxInfo(selectedFx) : null;
+        if (f == null) {
+            g.drawString(font, "Elegi un efecto de la linea", SIDE_X + 4, TEXT_TOP + 4, 0xFFAAAAAA, true);
+            g.drawString(font, "o agrega uno con el boton", SIDE_X + 4, TEXT_TOP + 16, 0xFFAAAAAA, true);
+            return;
+        }
+        List<String[]> rows = fxRows(f);
+        int y0 = TEXT_TOP + 16;
+        int bottom = y0 + rows.size() * FX_ROW + 4 + (f.kind().equals("particles") ? 20 : 0) + 40 + 4;
+        g.fill(SIDE_X, TEXT_TOP, SIDE_X + SIDE_W, bottom, 0xB0000000);
+        g.drawString(font, String.format(Locale.ROOT, "Efecto %d de %d", selectedFx + 1, CinematicPlayer.fxCount()),
+                SIDE_X + 4, TEXT_TOP + 4, 0xFFFF9F5A, true);
+        int y = y0;
+        for (String[] row : rows) {
+            g.drawString(font, fit(row[1], 88), SIDE_X + 4, y + 4, 0xFFFFFFFF, true);
+            if (row[0].equals("color")) {
+                g.fill(SIDE_X + 66, y + 3, SIDE_X + 82, y + 15, 0xFF000000);
+                g.fill(SIDE_X + 67, y + 4, SIDE_X + 81, y + 14, 0xFF000000 | f.color());
+            }
+            y += FX_ROW;
+        }
+    }
+
+    private void onFxButton(String id) {
+        switch (id) {
+            case "f_add" -> {
+                Vec3 pos = null;
+                if (selectedActor == null) {
+                    if (CinematicPlayer.isFreeCam()) pos = pickGround(width / 2, height / 2);
+                    if (pos == null) pos = CinematicPlayer.cameraPosition().add(cameraForward().scale(4.0));
+                }
+                selectedFx = CinematicPlayer.addFx(CinematicPlayer.timeSeconds(), pos, selectedActor);
+                toast(selectedActor != null ? "Efecto pegado a " + selectedActor : "Efecto agregado: usa \"Colocar en el piso\" para moverlo");
+            }
+            case "f_place" -> fxPlacing = !fxPlacing;
+            case "f_test" -> {
+                if (selectedFx >= 0) CinematicPlayer.previewFx(selectedFx);
+            }
+            case "f_del" -> {
+                CinematicPlayer.deleteFx(selectedFx);
+                selectedFx = -1;
+                fxPlacing = false;
+            }
+            default -> {
+                if (selectedFx < 0) return;
+                String body = id.substring(2);
+                char op = body.charAt(body.length() - 1);
+                String field = body.substring(0, body.length() - 1);
+                int sign = (op == '+' || op == '>') ? 1 : -1;
+                switch (field) {
+                    case "kind", "shape", "particle", "color", "actor", "bone" -> selectedFx = CinematicPlayer.cycleFx(selectedFx, field, sign);
+                    case "t" -> selectedFx = CinematicPlayer.adjustFx(selectedFx, "t", 0.05 * sign);
+                    case "d" -> selectedFx = CinematicPlayer.adjustFx(selectedFx, "d", 0.25 * sign);
+                    case "radius", "height", "size" -> selectedFx = CinematicPlayer.adjustFx(selectedFx, field, 0.25 * sign);
+                    case "rate" -> selectedFx = CinematicPlayer.adjustFx(selectedFx, "rate", 5.0 * sign);
+                    case "speed", "intensity" -> selectedFx = CinematicPlayer.adjustFx(selectedFx, field, 0.1 * sign);
+                    default -> { }
+                }
+            }
+        }
+    }
+
+    private int[] fxLanes() {
+        int n = CinematicPlayer.fxCount();
+        int[] lanes = new int[n];
+        double[] laneEnd = new double[MAX_LANES];
+        for (int i = 0; i < n; i++) {
+            CinematicPlayer.FxInfo f = CinematicPlayer.fxInfo(i);
+            int lane = MAX_LANES - 1;
+            for (int l = 0; l < MAX_LANES; l++) {
+                if (laneEnd[l] <= f.t() + 1e-6) { lane = l; break; }
+            }
+            lanes[i] = lane;
+            laneEnd[lane] = Math.max(laneEnd[lane], f.t() + f.duration());
+        }
+        return lanes;
+    }
+
+    private void renderFxLanes(GuiGraphics g) {
+        int x0 = tlX0(), x1 = tlX1();
+        double pxPerSec = (x1 - x0) / viewSpan;
+        for (int l = 0; l < MAX_LANES; l++) g.fill(x0, laneY(l), x1, laneY(l) + LANE_H, 0x28FFFFFF);
+        g.drawString(font, "Efectos", 6, laneY(0) + 4, 0xFFAAAAAA, true);
+        int[] lanes = fxLanes();
+        for (int i = 0; i < CinematicPlayer.fxCount(); i++) {
+            CinematicPlayer.FxInfo f = CinematicPlayer.fxInfo(i);
+            String label = f.kind().equals("particles") ? f.shape() + " " + f.particle() : fxKindLabel(f.kind());
+            drawClip(g, timeToX(f.t()), timeToX(f.t() + f.duration()), laneY(lanes[i]), fxColor(f.kind()), i == selectedFx, label, null, pxPerSec);
+        }
+    }
+
+    private boolean fxTimelineClick(int mx, int my) {
+        clampView();
+        int[] lanes = fxLanes();
+        for (int i = CinematicPlayer.fxCount() - 1; i >= 0; i--) {
+            int y = laneY(lanes[i]);
+            if (my < y || my >= y + LANE_H) continue;
+            CinematicPlayer.FxInfo f = CinematicPlayer.fxInfo(i);
+            int bx0 = timeToX(f.t()), bx1 = Math.max(timeToX(f.t() + f.duration()), bx0 + 6);
+            int kind = clipHit(mx, bx0, bx1);
+            if (kind > 0) {
+                selectedFx = i;
+                dragKind = 5 + kind; // 6 = mover, 7 = recortar el inicio, 8 = recortar el final
+                dragIndex = i;
+                dragMoved = false;
+                pressX = mx;
+                dragT0 = f.t();
+                dragLen0 = f.duration();
+                dragEnd0 = f.t() + f.duration();
+                dragGrab = xToTime(mx) - f.t();
+                return true;
+            }
+        }
+        scrubbing = true;
+        seekFromMouse(mx);
+        return true;
+    }
+
+    private void handleFxDrag(int mx) {
+        if (!dragMoved) {
+            if (Math.abs(mx - pressX) < 3) return;
+            dragMoved = true;
+            CinematicPlayer.pausePlayback();
+        }
+        double dur = CinematicPlayer.duration();
+        List<Double> others = new ArrayList<>();
+        for (int i = 0; i < CinematicPlayer.fxCount(); i++) {
+            if (i == dragIndex) continue;
+            CinematicPlayer.FxInfo f = CinematicPlayer.fxInfo(i);
+            others.add(f.t());
+            others.add(f.t() + f.duration());
+        }
+        int idx;
+        if (dragKind == 6) {
+            double nt = Math.max(0.0, Math.min(dur - 0.1, snapKeyTime(xToTime(mx) - dragGrab, others, -999)));
+            idx = CinematicPlayer.setFxTiming(dragIndex, nt, dragLen0, false);
+        } else if (dragKind == 7) {
+            double ns = Math.max(0.0, Math.min(dragEnd0 - 0.2, snapKeyTime(xToTime(mx), others, -999)));
+            idx = CinematicPlayer.setFxTiming(dragIndex, ns, dragEnd0 - ns, false);
+        } else {
+            double ne = Math.max(dragT0 + 0.2, snapKeyTime(xToTime(mx), others, -999));
+            idx = CinematicPlayer.setFxTiming(dragIndex, dragT0, ne - dragT0, false);
+        }
+        dragIndex = idx;
+        selectedFx = idx;
+    }
+
     // ------------------------------------------------------------ editor de audio (linea de texto y sonido)
     private int textRulerY() { return height - panelH() + 8; }
     private int subLaneY() { return textRulerY() + 18; }
@@ -1679,6 +1910,7 @@ public class CinematicEditorScreen extends Screen {
         if (overTimeline(mx, my)) {
             if (navClick(mx, my)) return true;
             if (timelineMode == 2) return textTimelineClick(mx, my);
+            if (timelineMode == 3) return fxTimelineClick(mx, my);
             clampView();
             if (timelineMode == 0) {
                 int hit = cameraKeyAt(mx, my);
@@ -1726,7 +1958,8 @@ public class CinematicEditorScreen extends Screen {
             return true;
         }
         if (dragKind != 0) {
-            if (dragKind >= 4) handleKeyDrag((int) event.x());
+            if (dragKind >= 6) handleFxDrag((int) event.x());
+            else if (dragKind >= 4) handleKeyDrag((int) event.x());
             else handleTextDrag((int) event.x());
             return true;
         }
@@ -1763,6 +1996,19 @@ public class CinematicEditorScreen extends Screen {
                 }
             }
         }
+        if (lookDragging && !movedPastThreshold && timelineMode == 3 && fxPlacing && selectedFx >= 0) {
+            if (!CinematicPlayer.isFreeCam()) {
+                toast("Pasa a la vista libre para colocar efectos");
+            } else {
+                Vec3 hit = pickGround((int) event.x(), (int) event.y());
+                if (hit == null) toast("No se encontro el piso en ese punto");
+                else {
+                    CinematicPlayer.setFxPosition(selectedFx, hit);
+                    fxPlacing = false;
+                    toast("Efecto colocado");
+                }
+            }
+        }
         scrubbing = false;
         lookDragging = false;
         return true;
@@ -1793,7 +2039,15 @@ public class CinematicEditorScreen extends Screen {
         }
         if (pickingAnim) return true;
         if (key == GLFW.GLFW_KEY_T) {
-            timelineMode = (timelineMode + 1) % 3;
+            timelineMode = (timelineMode + 1) % 4;
+            return true;
+        }
+        if (timelineMode == 3 && (key == GLFW.GLFW_KEY_DELETE || key == GLFW.GLFW_KEY_BACKSPACE)) {
+            if (selectedFx >= 0) {
+                CinematicPlayer.deleteFx(selectedFx);
+                selectedFx = -1;
+                fxPlacing = false;
+            }
             return true;
         }
         if (timelineMode != 2 && (key == GLFW.GLFW_KEY_DELETE || key == GLFW.GLFW_KEY_BACKSPACE)) {

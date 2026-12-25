@@ -39,6 +39,8 @@ public final class ActionAnimations {
 
     /** Tiempo que un golpe se queda en su ultima pose esperando el siguiente. */
     static final long COMBO_WINDOW_MS = 700;
+    /** Parte de la animacion del tercer golpe que se llega a ver antes de volver a estar de pie. */
+    private static final float FINISHER_CUT = 0.8f;
 
     private record Hold(String name, long animationEnd, long expires) {}
 
@@ -80,6 +82,7 @@ public final class ActionAnimations {
 
     public static void register() {
         ClientTickEvents.END_CLIENT_TICK.register(ActionAnimations::releaseFinishedAttacks);
+        SwingTrails.register();
 
         PlayerAnimationFactory.ANIMATION_DATA_FACTORY.registerFactory(
                 Enzoland5MODClient.ACTION_LAYER_ID,
@@ -189,9 +192,13 @@ public final class ActionAnimations {
         }
 
         current.put(targetUuid, animationName);
+        SwingTrails.start(targetUuid, animationName, speed);
         if (!loop && isComboAttack(animationName)) {
-            long end = System.currentTimeMillis() + (long) (1000 / speed);
-            holds.put(targetUuid, new Hold(animationName, end, end + COMBO_WINDOW_MS));
+            long duration = (long) (1000 / speed);
+            // El ultimo golpe no espera a nadie: se corta apenas termina el impacto
+            boolean finisher = animationName.endsWith("_3");
+            long end = System.currentTimeMillis() + (finisher ? (long) (duration * FINISHER_CUT) : duration);
+            holds.put(targetUuid, new Hold(animationName, end, finisher ? end : end + COMBO_WINDOW_MS));
             actionState.controller.triggerAnimation(PlayerRawAnimationBuilder.begin()
                     .then(Identifier.fromNamespaceAndPath("enzoland-5-mod", animationName), Animation.LoopType.HOLD_ON_LAST_FRAME)
                     .build());

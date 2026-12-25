@@ -38,6 +38,11 @@ import java.io.InputStream;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.particles.DustParticleOptions;
+import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.core.particles.ParticleType;
+import net.minecraft.core.particles.SimpleParticleType;
+import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.network.chat.Component;
@@ -81,6 +86,10 @@ public final class CinematicPlayer {
      * fadeIn / fadeOut en segundos; length = cuanto suena (0 = hasta que termina solo; la musica con length 0 se apaga al final de la escena);
      * reverb de 0 a 1; offset = segundo del archivo desde el que empieza a sonar (para recortar el inicio o partir un audio en dos).
      */
+    /** Efecto de la escena: particulas con forma, destello de pantalla o sacudida de camara. */
+    private record Fx(double t, double duration, String kind, String shape, String particle, int color, float radius, float height,
+                      float rate, float speed, float size, String actor, String bone, Vec3 pos, float intensity) {}
+
     private record AudioCue(double t, String sound, float volume, float fadeIn, float fadeOut, double length, float reverb, double offset) {}
     /** Estado de los ojos desde el instante t: look = hacia donde miran, lids = parpados. */
     private record EyeKey(double t, String look, String lids) {}
@@ -99,6 +108,7 @@ public final class CinematicPlayer {
         final Set<String> idleOff = new HashSet<>(); // actores con el stand desactivado
         final Map<String, Float> scales = new HashMap<>(); // escala de cada actor (1.0 = normal)
         final List<AudioCue> audio = new ArrayList<>();
+        final List<Fx> fx = new ArrayList<>();
         final Set<String> eyesOn = new HashSet<>();      // actores con el sistema de ojos activado
         final Set<String> blinkOff = new HashSet<>();    // actores con el pestaneo automatico apagado
         final Map<String, List<EyeKey>> eyeKeys = new LinkedHashMap<>();
@@ -122,6 +132,7 @@ public final class CinematicPlayer {
         long nextBlinkMs, blinkStartMs;
         int procLid = -1, procQx = 99, procQy = 99; // ultimo estado de ojos aplicado (sistema de pixeles elegidos)
         float eyeFx, eyeFy;                         // direccion suavizada de la mirada hacia la camara
+        UUID playerUuid;                            // jugador real que hace de este actor (si es de tipo jugador)
         final PoseModifier pose = new PoseModifier();
         boolean poseAttached;
 
@@ -358,12 +369,43 @@ public final class CinematicPlayer {
                 c.eyeKeys.put(e.getKey(), list);
             }
         }
+        if (root.has("effects")) {
+            for (JsonElement el : root.getAsJsonArray("effects")) {
+                JsonObject o = el.getAsJsonObject();
+                Vec3 pos = o.has("pos") ? readVec(o.getAsJsonArray("pos"), anchor) : null;
+                c.fx.add(new Fx(o.get("t").getAsDouble(), o.has("duration") ? o.get("duration").getAsDouble() : 2.0,
+                        o.has("kind") ? o.get("kind").getAsString() : "particles",
+                        o.has("shape") ? o.get("shape").getAsString() : "circulo",
+                        o.has("particle") ? o.get("particle").getAsString() : "flame",
+                        o.has("color") ? o.get("color").getAsInt() : 0xFFFFFF,
+                        o.has("radius") ? o.get("radius").getAsFloat() : 1.0f,
+                        o.has("height") ? o.get("height").getAsFloat() : 2.0f,
+                        o.has("rate") ? o.get("rate").getAsFloat() : 40f,
+                        o.has("speed") ? o.get("speed").getAsFloat() : 1.0f,
+                        o.has("size") ? o.get("size").getAsFloat() : 1.0f,
+                        str(o, "actor"), str(o, "bone"), pos,
+                        o.has("intensity") ? o.get("intensity").getAsFloat() : 1.0f));
+            }
+            c.fx.sort(Comparator.comparingDouble(Fx::t));
+        }
         return c;
     }
 
     // ------------------------------------------------------------ control
     public static void start(String id) {
-        start(id, List.of());
+        start(id, defaultGroup());
+    }
+
+    /** Jugadores de la escena cuando no se indican: todos los del mundo por orden alfabetico (igual que el servidor). */
+    private static List<UUID> defaultGroup() {
+        Minecraft mc = Minecraft.getInstance();
+        List<UUID> group = new ArrayList<>();
+        if (mc.level != null) {
+            mc.level.players().stream()
+                    .sorted(Comparator.comparing((AbstractClientPlayer p) -> p.getName().getString()))
+                    .forEach(p -> group.add(p.getUUID()));
+        }
+        return group;
     }
 
     /** group: los jugadores que participan, en orden (el puesto 1 del JSON es el primero de la lista). */
@@ -381,6 +423,7 @@ public final class CinematicPlayer {
         ClientLevel level = mc.level;
         if (level == null || mc.player == null) return;
         stop();
+        if (group.isEmpty()) group = defaultGroup(); // sin grupo (por ejemplo con /cine play) se usan los jugadores del mundo
 
         Cinematic c;
         try {
@@ -420,7 +463,8 @@ public final class CinematicPlayer {
                 if (playerUuid != null) applyPlayerSkin(m, playerUuid);
                 else applySkin(m, def);
             }
-            applyScale(m, track.getKey());
+            applyScale(m, track.getKey(), c.scales);
+            actor.playerUuid = playerUuid;
             level.addEntity(m);
             actors.add(actor);
         }
@@ -463,11 +507,7 @@ public final class CinematicPlayer {
         try {
             Minecraft mc = Minecraft.getInstance();
             if (mc.level == null || mc.player == null) return;
-            List<UUID> group = new ArrayList<>();
-            mc.level.players().stream()
-                    .sorted(Comparator.comparing((AbstractClientPlayer p) -> p.getName().getString()))
-                    .forEach(p -> group.add(p.getUUID()));
-            startInternal(id, group, true);
+            startInternal(id, defaultGroup(), true);
         } catch (Exception e) {
             report(e);
             stop();
@@ -487,6 +527,8 @@ public final class CinematicPlayer {
         recording = false;
         recSamples.clear();
         recBackup = null;
+        fxPlays.clear();
+        fxAcc.clear();
         releaseEyeTextures();
         current = null;
         subtitleEnd = 0;
@@ -658,6 +700,7 @@ public final class CinematicPlayer {
             }
         }
         updateSounds(t);
+        tickFx(t);
     }
 
     private static float turnToward(float current, float target, float maxStep) {
@@ -825,6 +868,7 @@ public final class CinematicPlayer {
         for (int i = 0; i < current.audio.size(); i++) {
             if (current.audio.get(i).t() <= t) firedAudio.add(i);
         }
+        fxAcc.clear();
         if (!paused) resumeCuesAt(t);
         for (int i = 0; i < current.events.size(); i++) {
             if (current.events.get(i).t() <= t) firedEvents.add(i);
@@ -1747,6 +1791,62 @@ public final class CinematicPlayer {
         return array;
     }
 
+    private record SkinSource(Identifier key, FaceBase base) {}
+
+    private static NativeImage readResourceImage(Identifier path) {
+        var resource = Minecraft.getInstance().getResourceManager().getResource(path);
+        if (resource.isEmpty()) return null;
+        try (InputStream in = resource.get().open()) {
+            return NativeImage.read(in);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Pixeles de la skin de un jugador real (la que tiene cargada el juego), o null si no se puede leer. */
+    private static NativeImage readPlayerSkinImage(UUID uuid) {
+        Minecraft mc = Minecraft.getInstance();
+        PlayerSkin skin = null;
+        if (mc.level != null && mc.level.getPlayerByUUID(uuid) instanceof AbstractClientPlayer player) skin = player.getSkin();
+        if (skin == null) skin = FeaturedPlayers.cachedSkin(uuid);
+        if (skin == null) return null;
+        Identifier path = skin.body().texturePath();
+        try {
+            AbstractTexture texture = mc.getTextureManager().getTexture(path);
+            if (texture instanceof DynamicTexture dynamic && dynamic.getPixels() != null) {
+                NativeImage source = dynamic.getPixels();
+                NativeImage copy = new NativeImage(source.getWidth(), source.getHeight(), false);
+                copy.copyFrom(source);
+                return copy;
+            }
+        } catch (Exception ignored) { }
+        return readResourceImage(path); // skins por defecto (Steve, Alex...) que vienen en los recursos del juego
+    }
+
+    /** Skin de la que salen los ojos de un actor: la del NPC, o la del jugador real que ocupa su puesto. */
+    private static SkinSource skinSourceOf(String actorId) {
+        if (current == null) return null;
+        ActorDef def = current.defs.get(actorId);
+        if (def != null && "player".equals(def.type())) {
+            UUID uuid = null;
+            for (Actor a : actors) if (a.id.equals(actorId)) uuid = a.playerUuid;
+            if (uuid == null) return null;
+            Identifier key = Identifier.fromNamespaceAndPath("enzoland5-dynamic", "player/" + uuid);
+            FaceBase base = BASE_CACHE.get(key.toString());
+            if (base == null) {
+                NativeImage image = readPlayerSkinImage(uuid);
+                if (image == null) return null;
+                base = new FaceBase(image, 8 * Math.max(1, image.getWidth() / 64));
+                BASE_CACHE.put(key.toString(), base);
+            }
+            return new SkinSource(key, base);
+        }
+        Identifier skin = skinTextureId(def);
+        if (skin == null) return null;
+        FaceBase base = faceBase(skin);
+        return base == null ? null : new SkinSource(skin, base);
+    }
+
     private static FaceBase faceBase(Identifier skin) {
         String key = skin.toString();
         FaceBase cached = BASE_CACHE.get(key);
@@ -1767,15 +1867,27 @@ public final class CinematicPlayer {
     /** La cara de la skin del actor (para elegir los pixeles de los ojos en el editor), o null si no tiene skin propia. */
     public static FaceData loadFace(String actorId) {
         if (current == null) return null;
-        Identifier skin = skinTextureId(current.defs.get(actorId));
-        if (skin == null) return null;
-        FaceBase base = faceBase(skin);
+        SkinSource source = skinSourceOf(actorId);
+        FaceBase base = source == null ? null : source.base();
+        NativeImage fallback = null;
+        if (base == null) {
+            ActorDef def = current.defs.get(actorId);
+            if (def != null && "player".equals(def.type())) {
+                // no se pudo leer la skin del jugador: se muestra la de Steve como referencia
+                fallback = readResourceImage(Identifier.parse("minecraft:textures/entity/player/wide/steve.png"));
+                if (fallback != null) {
+                    say("No se pudo leer la skin de ese jugador: se muestra la de Steve como referencia.");
+                    base = new FaceBase(fallback, 8 * Math.max(1, fallback.getWidth() / 64));
+                }
+            }
+        }
         if (base == null) return null;
         int tile = base.tile();
         int[] pixels = new int[tile * tile];
         for (int y = 0; y < tile; y++) {
             for (int x = 0; x < tile; x++) pixels[y * tile + x] = base.image().getPixel(tile + x, tile + y);
         }
+        if (fallback != null) fallback.close();
         return new FaceData(tile, pixels);
     }
 
@@ -2040,10 +2152,10 @@ public final class CinematicPlayer {
     }
 
     private static void updateProceduralEyes(Actor a, double t, ClientMannequin cm, PlayerSkin now, EyeSetup setup) {
-        Identifier skin = skinTextureId(current.defs.get(a.id));
-        if (skin == null) return;
-        FaceBase base = faceBase(skin);
-        if (base == null) return;
+        SkinSource source = skinSourceOf(a.id);
+        if (source == null) return;
+        Identifier skin = source.key();
+        FaceBase base = source.base();
 
         String[] state = eyeStateAt(a.id, t);
         long nowMs = System.currentTimeMillis();
@@ -2379,6 +2491,7 @@ public final class CinematicPlayer {
         m.setId(nextFakeId--);
 
         Actor actor = new Actor(id, m, keys);
+        actor.playerUuid = playerUuid;
         double t = elapsed();
         Vec3 pos = evalPos(keys, t);
         Double keyYaw = evalYaw(keys, t);
@@ -2494,9 +2607,11 @@ public final class CinematicPlayer {
         seek(elapsed());
     }
 
-    private static void applyScale(Mannequin m, String id) {
+    private static void applyScale(Mannequin m, String id) { applyScale(m, id, current.scales); }
+
+    private static void applyScale(Mannequin m, String id, Map<String, Float> scales) {
         AttributeInstance attribute = m.getAttribute(Attributes.SCALE);
-        if (attribute != null) attribute.setBaseValue(current.scales.getOrDefault(id, 1.0f));
+        if (attribute != null) attribute.setBaseValue(scales.getOrDefault(id, 1.0f));
     }
 
     /** Cambia la escala del actor (por ejemplo 0.5 para un bebe). */
@@ -2552,6 +2667,340 @@ public final class CinematicPlayer {
         int next = 0;
         for (int i = 0; i < HANDS.length; i++) if (Objects.equals(HANDS[i], d.mainHand())) next = (i + 1) % HANDS.length;
         setDef(id, new ActorDef(HANDS[next], d.offHand(), d.skin(), d.model(), d.type(), d.slot()));
+    }
+
+    // ------------------------------------------------------------ efectos (particulas, destello, sacudida)
+    public static final String[] FX_KINDS = {"particles", "flash", "shake"};
+    public static final String[] FX_SHAPES = {"circulo", "aro", "espiral", "esfera", "domo", "columna", "explosion", "cono", "orbita", "nube", "estrella"};
+    public static final String[] FX_PARTICLES = {"flame", "soul_fire_flame", "smoke", "large_smoke", "end_rod", "electric_spark", "crit",
+            "enchanted_hit", "glow", "happy_villager", "portal", "witch", "heart", "note", "cloud", "snowflake", "firework",
+            "totem_of_undying", "dragon_breath", "soul", "poof", "explosion", "lava", "dust"};
+    public static final int[] FX_COLORS = {0xFFFFFF, 0xFF4040, 0xFF9030, 0xFFE040, 0x50E050, 0x40E0E0, 0x4080FF, 0xB050FF, 0xFF60C0, 0x101010};
+
+    public record FxInfo(double t, double duration, String kind, String shape, String particle, int color, float radius, float height,
+                         float rate, float speed, float size, String actor, String bone, boolean hasPos, float intensity) {}
+
+    private static final Map<Integer, Double> fxAcc = new HashMap<>();
+    private static final List<FxPlay> fxPlays = new ArrayList<>();
+    private static final Map<String, ParticleOptions> FX_PARTICLE_CACHE = new HashMap<>();
+
+    private static final class FxPlay {
+        final Fx fx;
+        final long startNanos = System.nanoTime();
+        double acc;
+
+        FxPlay(Fx fx) { this.fx = fx; }
+    }
+
+    public static int fxCount() { return current == null ? 0 : current.fx.size(); }
+
+    public static FxInfo fxInfo(int i) {
+        if (current == null || i < 0 || i >= current.fx.size()) return null;
+        Fx f = current.fx.get(i);
+        return new FxInfo(f.t(), f.duration(), f.kind(), f.shape(), f.particle(), f.color(), f.radius(), f.height(), f.rate(), f.speed(),
+                f.size(), f.actor(), f.bone(), f.pos() != null, f.intensity());
+    }
+
+    private static int replaceFx(int i, Fx nf) {
+        current.fx.set(i, nf);
+        current.fx.sort(Comparator.comparingDouble(Fx::t));
+        fxAcc.clear();
+        return current.fx.indexOf(nf);
+    }
+
+    /** Agrega un efecto de particulas en el instante t, pegado a un actor o en un punto del mundo. */
+    public static int addFx(double t, Vec3 pos, String actorId) {
+        if (current == null) return -1;
+        Fx fx = new Fx(round2(t), 2.0, "particles", "espiral", "flame", 0xFF9030, 1.0f, 2.0f, 40f, 1.0f, 1.0f,
+                actorId, null, actorId == null ? pos : null, 1.0f);
+        current.fx.add(fx);
+        current.fx.sort(Comparator.comparingDouble(Fx::t));
+        return current.fx.indexOf(fx);
+    }
+
+    public static int setFxTiming(int i, double t, double duration, boolean reseek) {
+        FxInfo f = fxInfo(i);
+        if (f == null) return i;
+        Fx o = current.fx.get(i);
+        return replaceFx(i, new Fx(round2(Math.max(0.0, t)), round2(Math.max(0.2, duration)), o.kind(), o.shape(), o.particle(), o.color(),
+                o.radius(), o.height(), o.rate(), o.speed(), o.size(), o.actor(), o.bone(), o.pos(), o.intensity()));
+    }
+
+    /** field: t, duration, radius, height, rate, speed, size o intensity. */
+    public static int adjustFx(int i, String field, double delta) {
+        if (current == null || i < 0 || i >= current.fx.size()) return i;
+        Fx o = current.fx.get(i);
+        double t = o.t(), duration = o.duration();
+        float radius = o.radius(), height = o.height(), rate = o.rate(), speed = o.speed(), size = o.size(), intensity = o.intensity();
+        switch (field) {
+            case "t" -> t = round2(Math.max(0.0, Math.min(current.duration, o.t() + delta)));
+            case "d" -> duration = round2(Math.max(0.2, Math.min(60.0, o.duration() + delta)));
+            case "radius" -> radius = (float) Math.max(0.1, Math.min(12.0, round2(o.radius() + delta)));
+            case "height" -> height = (float) Math.max(0.0, Math.min(12.0, round2(o.height() + delta)));
+            case "rate" -> rate = (float) Math.max(1.0, Math.min(400.0, round2(o.rate() + delta)));
+            case "speed" -> speed = (float) Math.max(0.1, Math.min(5.0, round2(o.speed() + delta)));
+            case "size" -> size = (float) Math.max(0.3, Math.min(5.0, round2(o.size() + delta)));
+            case "intensity" -> intensity = (float) Math.max(0.05, Math.min(3.0, round2(o.intensity() + delta)));
+            default -> { }
+        }
+        return replaceFx(i, new Fx(t, duration, o.kind(), o.shape(), o.particle(), o.color(), radius, height, rate, speed, size,
+                o.actor(), o.bone(), o.pos(), intensity));
+    }
+
+    private static int cycleIn(String[] values, String current, int dir) {
+        int index = 0;
+        for (int k = 0; k < values.length; k++) if (values[k].equals(current)) index = k;
+        return ((index + dir) % values.length + values.length) % values.length;
+    }
+
+    /** field: kind, shape, particle, color, actor o bone. dir = 1 o -1. */
+    public static int cycleFx(int i, String field, int dir) {
+        if (current == null || i < 0 || i >= current.fx.size()) return i;
+        Fx o = current.fx.get(i);
+        String kind = o.kind(), shape = o.shape(), particle = o.particle(), actor = o.actor(), bone = o.bone();
+        int color = o.color();
+        Vec3 pos = o.pos();
+        switch (field) {
+            case "kind" -> kind = FX_KINDS[cycleIn(FX_KINDS, o.kind(), dir)];
+            case "shape" -> shape = FX_SHAPES[cycleIn(FX_SHAPES, o.shape(), dir)];
+            case "particle" -> particle = FX_PARTICLES[cycleIn(FX_PARTICLES, o.particle(), dir)];
+            case "color" -> {
+                int index = 0;
+                for (int k = 0; k < FX_COLORS.length; k++) if (FX_COLORS[k] == o.color()) index = k;
+                color = FX_COLORS[((index + dir) % FX_COLORS.length + FX_COLORS.length) % FX_COLORS.length];
+            }
+            case "actor" -> {
+                List<String> ids = new ArrayList<>(current.tracks.keySet());
+                Collections.sort(ids);
+                ids.add(0, "");
+                int index = ids.indexOf(o.actor() == null ? "" : o.actor());
+                String next = ids.get(((Math.max(0, index) + dir) % ids.size() + ids.size()) % ids.size());
+                if (next.isEmpty()) { // se despega del actor: queda donde estaba
+                    if (pos == null) pos = fxOrigin(o);
+                    actor = null;
+                    bone = null;
+                } else {
+                    actor = next;
+                    pos = null;
+                }
+            }
+            case "bone" -> {
+                if (o.actor() == null) break;
+                String[] options = new String[CinematicPlayer.POSE_BONES.length + 1];
+                options[0] = "";
+                System.arraycopy(POSE_BONES, 0, options, 1, POSE_BONES.length);
+                String next = options[cycleIn(options, o.bone() == null ? "" : o.bone(), dir)];
+                bone = next.isEmpty() ? null : next;
+            }
+            default -> { }
+        }
+        return replaceFx(i, new Fx(o.t(), o.duration(), kind, shape, particle, color, o.radius(), o.height(), o.rate(), o.speed(),
+                o.size(), actor, bone, pos, o.intensity()));
+    }
+
+    /** Pone el efecto en un punto del mundo (lo despega de cualquier actor). */
+    public static void setFxPosition(int i, Vec3 pos) {
+        if (current == null || i < 0 || i >= current.fx.size()) return;
+        Fx o = current.fx.get(i);
+        replaceFx(i, new Fx(o.t(), o.duration(), o.kind(), o.shape(), o.particle(), o.color(), o.radius(), o.height(), o.rate(), o.speed(),
+                o.size(), null, null, pos, o.intensity()));
+    }
+
+    public static void deleteFx(int i) {
+        if (current == null || i < 0 || i >= current.fx.size()) return;
+        current.fx.remove(i);
+        fxAcc.clear();
+    }
+
+    /** Reproduce el efecto ahora mismo, sin importar donde este el cursor de la escena. */
+    public static void previewFx(int i) {
+        if (current == null || i < 0 || i >= current.fx.size()) return;
+        fxPlays.add(new FxPlay(current.fx.get(i)));
+    }
+
+    private static Vec3 fxOrigin(Fx fx) {
+        if (fx.actor() != null) {
+            for (Actor a : actors) {
+                if (!a.id.equals(fx.actor())) continue;
+                if (fx.bone() != null) {
+                    Vec3 p = actorBonePivot(a.id, fx.bone());
+                    if (p != null) return p;
+                }
+                return a.entity.position();
+            }
+        }
+        return fx.pos();
+    }
+
+    private static ParticleOptions fxParticleOptions(Fx fx) {
+        if ("dust".equals(fx.particle())) return new DustParticleOptions(fx.color() & 0xFFFFFF, Math.max(0.3f, fx.size()));
+        ParticleOptions cached = FX_PARTICLE_CACHE.get(fx.particle());
+        if (cached != null) return cached;
+        try {
+            Identifier id = fx.particle().contains(":") ? Identifier.parse(fx.particle()) : Identifier.fromNamespaceAndPath("minecraft", fx.particle());
+            ParticleType<?> type = BuiltInRegistries.PARTICLE_TYPE.getValue(id);
+            if (type instanceof SimpleParticleType simple) {
+                FX_PARTICLE_CACHE.put(fx.particle(), simple);
+                return simple;
+            }
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    private static double[] unitVector(java.util.concurrent.ThreadLocalRandom r) {
+        double z = r.nextDouble() * 2 - 1, phi = r.nextDouble() * Math.PI * 2, xy = Math.sqrt(1 - z * z);
+        return new double[]{xy * Math.cos(phi), z, xy * Math.sin(phi)};
+    }
+
+    /** Un punto (y su velocidad) de la forma del efecto: {x, y, z, vx, vy, vz} relativos al origen. p = avance del efecto (0 a 1). */
+    private static double[] fxSample(Fx fx, double p, double time, int i, int n) {
+        java.util.concurrent.ThreadLocalRandom r = java.util.concurrent.ThreadLocalRandom.current();
+        double R = Math.max(0.05, fx.radius()), H = Math.max(0.0, fx.height()), S = fx.speed();
+        double a = r.nextDouble() * Math.PI * 2;
+        double centerY = H > 0.01 ? H * 0.5 : R;
+        switch (fx.shape()) {
+            case "circulo":
+                return new double[]{R * Math.cos(a), 0.05, R * Math.sin(a), 0, 0.01 * S, 0};
+            case "aro": {
+                double rr = R * Math.min(1.0, p);
+                return new double[]{rr * Math.cos(a), 0.05, rr * Math.sin(a), Math.cos(a) * 0.03 * S, 0, Math.sin(a) * 0.03 * S};
+            }
+            case "espiral": {
+                double ang = p * Math.PI * 2 * 4 + (i % 2) * Math.PI + (i / 2) * 0.25;
+                return new double[]{R * Math.cos(ang), H * p, R * Math.sin(ang), 0, 0.004 * S, 0};
+            }
+            case "esfera": {
+                double[] u = unitVector(r);
+                return new double[]{u[0] * R, centerY + u[1] * R, u[2] * R, 0, 0, 0};
+            }
+            case "domo": {
+                double[] u = unitVector(r);
+                return new double[]{u[0] * R, Math.abs(u[1]) * R, u[2] * R, 0, 0, 0};
+            }
+            case "columna": {
+                double rr = R * Math.sqrt(r.nextDouble());
+                return new double[]{rr * Math.cos(a), H * r.nextDouble(), rr * Math.sin(a), 0, 0.08 * S, 0};
+            }
+            case "explosion": {
+                double[] u = unitVector(r);
+                double speed = (0.1 + 0.3 * r.nextDouble()) * S;
+                return new double[]{0, centerY, 0, u[0] * speed, u[1] * speed, u[2] * speed};
+            }
+            case "cono": {
+                double h = H * r.nextDouble();
+                double rr = H > 0.01 ? R * (h / H) : R;
+                return new double[]{rr * Math.cos(a), h, rr * Math.sin(a), 0, 0.02 * S, 0};
+            }
+            case "orbita": {
+                double ang = time * 5.5 + i * Math.PI * 2 / Math.max(1, n);
+                return new double[]{R * Math.cos(ang), centerY + 0.25 * Math.sin(time * 3 + i), R * Math.sin(ang), 0, 0, 0};
+            }
+            case "nube": {
+                double[] u = unitVector(r);
+                double d = Math.cbrt(r.nextDouble()) * R;
+                return new double[]{u[0] * d, centerY + u[1] * d, u[2] * d, 0, 0.005 * S, 0};
+            }
+            case "estrella": { // estrella de 5 puntas que va girando
+                int edge = r.nextInt(10);
+                double f = r.nextDouble(), spin = time * 1.2;
+                double a0 = spin + edge * Math.PI / 5, a1 = spin + (edge + 1) * Math.PI / 5;
+                double r0 = edge % 2 == 0 ? R : R * 0.4, r1 = edge % 2 == 0 ? R * 0.4 : R;
+                double x = r0 * Math.cos(a0) + (r1 * Math.cos(a1) - r0 * Math.cos(a0)) * f;
+                double z = r0 * Math.sin(a0) + (r1 * Math.sin(a1) - r0 * Math.sin(a0)) * f;
+                return new double[]{x, H > 0.01 ? centerY : 0.1, z, 0, 0.005 * S, 0};
+            }
+            default:
+                return new double[]{0, 0, 0, 0, 0, 0};
+        }
+    }
+
+    private static void spawnFx(Fx fx, double p, double time, int n) {
+        if (n <= 0) return;
+        ClientLevel level = Minecraft.getInstance().level;
+        if (level == null) return;
+        ParticleOptions options = fxParticleOptions(fx);
+        Vec3 origin = fxOrigin(fx);
+        if (options == null || origin == null) return;
+        n = Math.min(n, 80);
+        for (int i = 0; i < n; i++) {
+            double[] s = fxSample(fx, p, time, i, n);
+            level.addParticle(options, origin.x + s[0], origin.y + s[1], origin.z + s[2], s[3], s[4], s[5]);
+        }
+    }
+
+    /** Una vez por tick: genera las particulas de los efectos activos y de las pruebas. */
+    private static void tickFx(double t) {
+        if (Minecraft.getInstance().level == null) return;
+        if (current != null && (!paused || !editing)) {
+            for (int i = 0; i < current.fx.size(); i++) {
+                Fx fx = current.fx.get(i);
+                if (!"particles".equals(fx.kind()) || t < fx.t() || t > fx.t() + fx.duration()) continue;
+                double acc = fxAcc.getOrDefault(i, 0.0) + fx.rate() * 0.05;
+                int n = (int) acc;
+                fxAcc.put(i, acc - n);
+                spawnFx(fx, (t - fx.t()) / Math.max(0.01, fx.duration()), t, n);
+            }
+        }
+        Iterator<FxPlay> it = fxPlays.iterator();
+        while (it.hasNext()) {
+            FxPlay play = it.next();
+            double local = (System.nanoTime() - play.startNanos) / 1e9;
+            if (local > play.fx.duration()) { it.remove(); continue; }
+            if ("particles".equals(play.fx.kind())) {
+                play.acc += play.fx.rate() * 0.05;
+                int n = (int) play.acc;
+                play.acc -= n;
+                spawnFx(play.fx, local / Math.max(0.01, play.fx.duration()), local, n);
+            }
+        }
+    }
+
+    /** Sube rapido y baja suave, como un destello de camara. */
+    private static float fxEnvelope(double p) {
+        p = Math.max(0.0, Math.min(1.0, p));
+        return p < 0.1 ? (float) (p / 0.1) : (float) Math.pow(1 - (p - 0.1) / 0.9, 1.5);
+    }
+
+    /** Destello de pantalla de este instante en ARGB (0 = ninguno). En el editor solo se ve al reproducir o al probar. */
+    public static int flashArgb() {
+        if (current == null || !active) return 0;
+        float best = 0;
+        int color = 0xFFFFFF;
+        if (!paused || !editing) {
+            double t = elapsed();
+            for (Fx fx : current.fx) {
+                if (!"flash".equals(fx.kind()) || t < fx.t() || t > fx.t() + fx.duration()) continue;
+                float a = fx.intensity() * fxEnvelope((t - fx.t()) / Math.max(0.01, fx.duration()));
+                if (a > best) { best = a; color = fx.color(); }
+            }
+        }
+        for (FxPlay play : fxPlays) {
+            if (!"flash".equals(play.fx.kind())) continue;
+            double local = (System.nanoTime() - play.startNanos) / 1e9;
+            float a = play.fx.intensity() * fxEnvelope(local / Math.max(0.01, play.fx.duration()));
+            if (a > best) { best = a; color = play.fx.color(); }
+        }
+        int alpha = (int) (Math.min(1f, best) * 255);
+        return alpha <= 0 ? 0 : (alpha << 24) | (color & 0xFFFFFF);
+    }
+
+    /** Sacudida extra de camara por los efectos activos. */
+    public static float fxShake() {
+        if (current == null || !active) return 0f;
+        float total = 0;
+        if (!paused || !editing) {
+            double t = elapsed();
+            for (Fx fx : current.fx) {
+                if (!"shake".equals(fx.kind()) || t < fx.t() || t > fx.t() + fx.duration()) continue;
+                total += fx.intensity() * fxEnvelope((t - fx.t()) / Math.max(0.01, fx.duration()));
+            }
+        }
+        for (FxPlay play : fxPlays) {
+            if (!"shake".equals(play.fx.kind())) continue;
+            double local = (System.nanoTime() - play.startNanos) / 1e9;
+            total += play.fx.intensity() * fxEnvelope(local / Math.max(0.01, play.fx.duration()));
+        }
+        return total;
     }
 
     // ------------------------------------------------------------ gizmo de huesos y claves de actor
@@ -3007,6 +3456,34 @@ public final class CinematicPlayer {
         }
         root.add("audio", audioArr);
 
+        JsonArray fxArr = new JsonArray();
+        for (Fx fx : c.fx) {
+            JsonObject o = new JsonObject();
+            o.addProperty("t", round2(fx.t()));
+            o.addProperty("duration", round2(fx.duration()));
+            o.addProperty("kind", fx.kind());
+            if ("particles".equals(fx.kind())) {
+                o.addProperty("shape", fx.shape());
+                o.addProperty("particle", fx.particle());
+                o.addProperty("radius", round2(fx.radius()));
+                o.addProperty("height", round2(fx.height()));
+                o.addProperty("rate", round2(fx.rate()));
+                o.addProperty("speed", round2(fx.speed()));
+                o.addProperty("size", round2(fx.size()));
+                if (fx.actor() != null) o.addProperty("actor", fx.actor());
+                if (fx.bone() != null) o.addProperty("bone", fx.bone());
+            } else {
+                o.addProperty("intensity", round2(fx.intensity()));
+            }
+            o.addProperty("color", fx.color());
+            if (fx.pos() != null && fx.actor() == null) {
+                Vec3 p = toLocal(fx.pos(), c.anchor);
+                o.add("pos", arr(p.x, p.y, p.z));
+            }
+            fxArr.add(o);
+        }
+        if (fxArr.size() > 0) root.add("effects", fxArr);
+
         JsonObject eyeObj = new JsonObject();
         for (Map.Entry<String, List<EyeKey>> e : c.eyeKeys.entrySet()) {
             if (e.getValue().isEmpty()) continue;
@@ -3114,13 +3591,13 @@ public final class CinematicPlayer {
     public static float cameraYaw() {
         if (freeCam) return freeYaw;
         Cam c = evalCameraSafe();
-        return c.yaw() + (float) (Enzoland5CameraState.getShakeYawOffset() * c.shake());
+        return c.yaw() + (float) (Enzoland5CameraState.getShakeYawOffset() * (c.shake() + fxShake()));
     }
 
     public static float cameraPitch() {
         if (freeCam) return freePitch;
         Cam c = evalCameraSafe();
-        return c.pitch() + (float) (Enzoland5CameraState.getShakePitchOffset() * c.shake());
+        return c.pitch() + (float) (Enzoland5CameraState.getShakePitchOffset() * (c.shake() + fxShake()));
     }
 
     /** FOV del plano actual, o null si el plano no define uno (todavia no se aplica: falta el mixin de FOV). */
