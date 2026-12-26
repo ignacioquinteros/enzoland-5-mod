@@ -20,7 +20,8 @@ public class CanidAnimatable implements GeoReplacedEntity {
         controllers.add(new AnimationController<CanidAnimatable>("main", 3, test -> {
             String name = test.getDataOrDefault(ANIMATION, "idle");
             String full = "animation.canid_" + test.getDataOrDefault(LEVEL, 1) + "." + name;
-            return test.setAndContinue(name.startsWith("attack_")
+            boolean once = name.startsWith("attack_") || name.equals("dodge") || name.equals("recoil");
+            return test.setAndContinue(once
                     ? RawAnimation.begin().thenPlayAndHold(full)
                     : RawAnimation.begin().thenLoop(full));
         }));
