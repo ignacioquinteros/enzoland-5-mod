@@ -321,6 +321,8 @@ public class Enzoland5MODClient implements ClientModInitializer {
 
         com.example.client.rey.ReyClient.register();
         com.example.client.cart.CartClient.register();
+        com.example.client.canid.CanidClient.register();
+        SwimGuard.register();
         ClientPlayNetworking.registerGlobalReceiver(PlayerActionBroadcastPayload.TYPE, (payload, context) -> {
             context.client().execute(() -> {
                 try {

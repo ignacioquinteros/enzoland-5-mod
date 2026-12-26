@@ -17,7 +17,8 @@
 		"MusicManagerMixin",
 		"NoVanillaAttackMixin",
 		"SingleQuadParticleAccessor",
-		"CartDispatcherMixin"
+		"CartDispatcherMixin",
+		"CanidDispatcherMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

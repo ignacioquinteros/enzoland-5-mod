@@ -2669,6 +2669,106 @@ public final class CinematicPlayer {
         setDef(id, new ActorDef(HANDS[next], d.offHand(), d.skin(), d.model(), d.type(), d.slot()));
     }
 
+    // ------------------------------------------------------------ elecciones directas (para los selectores visuales)
+    public static final int[] FX_PALETTE = {0xFFFFFF, 0xC0C0C0, 0x707070, 0x101010, 0xFF4040, 0xB02020, 0xFF9030, 0xFFC040, 0xFFE040,
+            0xC0E040, 0x50E050, 0x20A040, 0x40E0C0, 0x40E0E0, 0x4090FF, 0x2040C0, 0x8050FF, 0xB050FF, 0xFF60C0, 0xFF3080,
+            0x8B5A2B, 0xFFD0A0, 0x80FFFF, 0xFFFF99};
+
+    public static List<String> actorIdsSorted() {
+        List<String> ids = new ArrayList<>();
+        if (current != null) ids.addAll(current.tracks.keySet());
+        Collections.sort(ids);
+        return ids;
+    }
+
+    public static void setActorHand(String id, String item) {
+        if (current == null) return;
+        ActorDef d = defOf(id);
+        setDef(id, new ActorDef(item == null || item.isEmpty() ? null : item, d.offHand(), d.skin(), d.model(), d.type(), d.slot()));
+    }
+
+    /** skinName = nombre de textures/npc (sin extension) o null para la skin por defecto. */
+    public static void setActorSkin(String id, String skinName) {
+        if (current == null) return;
+        ActorDef d = defOf(id);
+        setDef(id, new ActorDef(d.mainHand(), d.offHand(), skinName == null || skinName.isEmpty() ? null : skinName, d.model(), d.type(), d.slot()));
+    }
+
+    public static void setActorModel(String id, String model) {
+        if (current == null) return;
+        ActorDef d = defOf(id);
+        setDef(id, new ActorDef(d.mainHand(), d.offHand(), d.skin(), model, d.type(), d.slot()));
+    }
+
+    public static void setActorSlot(String id, int slot) {
+        if (current == null) return;
+        ActorDef d = defOf(id);
+        setDef(id, new ActorDef(d.mainHand(), d.offHand(), d.skin(), d.model(), d.type(), Math.max(1, Math.min(10, slot))));
+    }
+
+    public static int setKeyEase(int i, String ease) {
+        if (current == null || i < 0 || i >= current.camera.size()) return i;
+        CamKey k = current.camera.get(i);
+        return replaceKey(i, new CamKey(k.t(), k.pos(), k.yaw(), k.pitch(), k.fov(), k.shake(), k.cut(), ease, k.fade()));
+    }
+
+    /** {mirada, parpados} de los ojos del actor en el instante t. */
+    public static String[] eyeState(String id, double t) { return eyeStateAt(id, t); }
+
+    public static void setEyeLook(String id, double t, String look) {
+        if (current == null) return;
+        setEyeKey(id, t, look, eyeStateAt(id, t)[1]);
+    }
+
+    public static void setEyeLids(String id, double t, String lids) {
+        if (current == null) return;
+        setEyeKey(id, t, eyeStateAt(id, t)[0], lids);
+    }
+
+    /** field: kind, shape, particle, color (numero), actor o bone (vacio = ninguno). */
+    public static int setFxChoice(int i, String field, String value) {
+        if (current == null || i < 0 || i >= current.fx.size()) return i;
+        Fx o = current.fx.get(i);
+        String kind = o.kind(), shape = o.shape(), particle = o.particle(), actor = o.actor(), bone = o.bone();
+        int color = o.color();
+        Vec3 pos = o.pos();
+        switch (field) {
+            case "kind" -> kind = value;
+            case "shape" -> shape = value;
+            case "particle" -> particle = value;
+            case "color" -> {
+                try { color = Integer.parseInt(value); } catch (NumberFormatException ignored) { }
+            }
+            case "actor" -> {
+                if (value.isEmpty()) {
+                    if (o.actor() != null && pos == null) pos = fxOrigin(o);
+                    actor = null;
+                    bone = null;
+                } else {
+                    actor = value;
+                    pos = null;
+                }
+            }
+            case "bone" -> bone = value.isEmpty() ? null : value;
+            default -> { }
+        }
+        return replaceFx(i, new Fx(o.t(), o.duration(), kind, shape, particle, color, o.radius(), o.height(), o.rate(), o.speed(),
+                o.size(), actor, bone, pos, o.intensity()));
+    }
+
+    /** Puntos de muestra de una forma de efecto (x, y, z) para dibujar su icono. */
+    public static List<double[]> fxShapePreview(String shape) {
+        Fx fx = new Fx(0, 2, "particles", shape, "flame", 0xFFFFFF, 1f, 2f, 40f, 1f, 1f, null, null, null, 1f);
+        List<double[]> points = new ArrayList<>();
+        int n = 80;
+        for (int i = 0; i < n; i++) {
+            double[] sample = fxSample(fx, i / (double) n, i * 0.05, i, n);
+            double k = shape.equals("explosion") ? 6.0 : 0.0; // la explosion se dibuja hacia donde van las particulas
+            points.add(new double[]{sample[0] + sample[3] * k, sample[1] + sample[4] * k, sample[2] + sample[5] * k});
+        }
+        return points;
+    }
+
     // ------------------------------------------------------------ efectos (particulas, destello, sacudida)
     public static final String[] FX_KINDS = {"particles", "flash", "shake"};
     public static final String[] FX_SHAPES = {"circulo", "aro", "espiral", "esfera", "domo", "columna", "explosion", "cono", "orbita", "nube", "estrella"};

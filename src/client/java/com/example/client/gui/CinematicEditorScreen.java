@@ -330,7 +330,7 @@ public class CinematicEditorScreen extends Screen {
             case "k_d-" -> selectedKey = CinematicPlayer.adjustKey(selectedKey, "fade", -0.1);
             case "k_d+" -> selectedKey = CinematicPlayer.adjustKey(selectedKey, "fade", 0.1);
             case "k_cut" -> selectedKey = CinematicPlayer.toggleKeyCut(selectedKey);
-            case "k_ease" -> selectedKey = CinematicPlayer.cycleKeyEase(selectedKey);
+            case "k_ease" -> chooseEase();
             case "k_pose" -> {
                 if (!CinematicPlayer.isFreeCam()) toast("Pasa a la vista libre para actualizar la pose");
                 else selectedKey = CinematicPlayer.setKeyPoseFromView(selectedKey);
@@ -350,8 +350,8 @@ public class CinematicEditorScreen extends Screen {
         switch (id) {
             case "e_on" -> CinematicPlayer.toggleEyes(selectedActor);
             case "e_blink" -> CinematicPlayer.toggleBlink(selectedActor);
-            case "e_look" -> CinematicPlayer.cycleEyeLook(selectedActor, t);
-            case "e_lids" -> CinematicPlayer.cycleEyeLids(selectedActor, t);
+            case "e_look" -> chooseEyeLook(t);
+            case "e_lids" -> chooseEyeLids(t);
             case "e_delkey" -> CinematicPlayer.deleteEyeKeyNear(selectedActor, t);
             case "e_pick" -> {
                 CinematicPlayer.FaceData face = CinematicPlayer.loadFace(selectedActor);
@@ -375,7 +375,7 @@ public class CinematicEditorScreen extends Screen {
                     case "p_inv0" -> GIZMO_INVERT[0] = !GIZMO_INVERT[0];
                     case "p_inv1" -> GIZMO_INVERT[1] = !GIZMO_INVERT[1];
                     case "p_inv2" -> GIZMO_INVERT[2] = !GIZMO_INVERT[2];
-                    case "p_bone" -> poseBoneIndex = (poseBoneIndex + 1) % CinematicPlayer.POSE_BONES.length;
+                    case "p_bone" -> chooseBone();
                     case "p_x-" -> CinematicPlayer.nudgePose(selectedActor, bone, t, 0, -5);
                     case "p_x+" -> CinematicPlayer.nudgePose(selectedActor, bone, t, 0, 5);
                     case "p_y-" -> CinematicPlayer.nudgePose(selectedActor, bone, t, 1, -5);
@@ -410,11 +410,11 @@ public class CinematicEditorScreen extends Screen {
     private void onSelectedActorButton(String id) {
         if (selectedActor == null) return;
         switch (id) {
-            case "a_type" -> CinematicPlayer.toggleActorType(selectedActor);
-            case "a_slot" -> CinematicPlayer.cycleActorSlot(selectedActor);
-            case "a_skin" -> CinematicPlayer.cycleActorSkin(selectedActor);
-            case "a_model" -> CinematicPlayer.cycleActorModel(selectedActor);
-            case "a_hand" -> CinematicPlayer.cycleActorHand(selectedActor);
+            case "a_type" -> chooseActorType();
+            case "a_slot" -> chooseActorSlot();
+            case "a_skin" -> chooseActorSkin();
+            case "a_model" -> chooseActorModel();
+            case "a_hand" -> chooseActorHand();
             case "a_idle" -> CinematicPlayer.toggleActorIdle(selectedActor);
             case "a_sc-" -> CinematicPlayer.adjustActorScale(selectedActor, -0.1f);
             case "a_sc+" -> CinematicPlayer.adjustActorScale(selectedActor, 0.1f);
@@ -440,11 +440,168 @@ public class CinematicEditorScreen extends Screen {
     private int pickerVisibleRows() { return Math.max(1, (pickerH() - 22 - 26) / 14); }
 
     private void openPicker(String title, List<String> options, java.util.function.Consumer<String> action) {
-        pickerTitle = title;
-        animOptions = options;
-        animScroll = 0;
-        pickerAction = action;
-        pickingAnim = true;
+        boolean sounds = title.startsWith("Audio");
+        List<ChoiceScreen.Option> list = new ArrayList<>();
+        for (String o : options) {
+            String label = o.replace("enzoland-5-mod:", "");
+            list.add(new ChoiceScreen.Option(o, label, sounds ? ChoiceIcons.sound(o) : null));
+        }
+        choose(title.replace(" (rueda: desplazar)", ""), list, null, action, sounds ? v -> CinematicPlayer.previewSound(v, 1.0f) : null,
+                sounds ? 190 : 170, sounds ? 20 : 16, true);
+    }
+
+    private void choose(String title, List<ChoiceScreen.Option> options, String selected, java.util.function.Consumer<String> onPick,
+                        java.util.function.Consumer<String> onPreview, int tileW, int tileH, boolean labels) {
+        Minecraft.getInstance().setScreen(new ChoiceScreen(this, title, options, selected, onPick, onPreview, tileW, tileH, labels));
+    }
+
+    // ------------------------------------------------------------ selectores visuales
+    private static String cap(String s) { return s.isEmpty() ? s : Character.toUpperCase(s.charAt(0)) + s.substring(1).replace('_', ' '); }
+
+    private void chooseActorType() {
+        String actor = selectedActor;
+        CinematicPlayer.ActorInfo info = CinematicPlayer.actorInfo(actor);
+        if (info == null) return;
+        List<ChoiceScreen.Option> o = List.of(
+                new ChoiceScreen.Option("npc", "NPC (skin propia)", ChoiceIcons.npcSkin("herrero")),
+                new ChoiceScreen.Option("player", "Jugador real", ChoiceIcons.body(null, 3)));
+        choose("Tipo de actor", o, info.type(), v -> {
+            if (!v.equals(info.type())) CinematicPlayer.toggleActorType(actor);
+        }, null, 120, 64, true);
+    }
+
+    private void chooseActorSlot() {
+        String actor = selectedActor;
+        CinematicPlayer.ActorInfo info = CinematicPlayer.actorInfo(actor);
+        if (info == null) return;
+        List<ChoiceScreen.Option> o = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) o.add(new ChoiceScreen.Option(String.valueOf(i), "Puesto " + i, ChoiceIcons.text(String.valueOf(i))));
+        choose("Puesto del jugador (por orden alfabetico)", o, String.valueOf(info.slot()), v -> CinematicPlayer.setActorSlot(actor, Integer.parseInt(v)),
+                null, 70, 46, true);
+    }
+
+    private void chooseActorSkin() {
+        String actor = selectedActor;
+        CinematicPlayer.ActorInfo info = CinematicPlayer.actorInfo(actor);
+        if (info == null) return;
+        List<ChoiceScreen.Option> o = new ArrayList<>();
+        o.add(new ChoiceScreen.Option("", "Por defecto", ChoiceIcons.text("?")));
+        for (String skin : CinematicPlayer.availableSkins()) o.add(new ChoiceScreen.Option(skin, skin, ChoiceIcons.npcSkin(skin)));
+        String current = info.skin() == null ? "" : info.skin().replace("enzoland-5-mod:npc/", "");
+        choose("Skin del NPC", o, current, v -> CinematicPlayer.setActorSkin(actor, v), null, 74, 64, true);
+    }
+
+    private void chooseActorModel() {
+        String actor = selectedActor;
+        CinematicPlayer.ActorInfo info = CinematicPlayer.actorInfo(actor);
+        if (info == null) return;
+        List<ChoiceScreen.Option> o = List.of(
+                new ChoiceScreen.Option("slim", "Brazos finos (slim)", ChoiceIcons.body(null, 3)),
+                new ChoiceScreen.Option("wide", "Brazos anchos (wide)", ChoiceIcons.body(null, 4)));
+        choose("Modelo del cuerpo", o, info.model(), v -> CinematicPlayer.setActorModel(actor, v), null, 130, 80, true);
+    }
+
+    private void chooseActorHand() {
+        String actor = selectedActor;
+        CinematicPlayer.ActorInfo info = CinematicPlayer.actorInfo(actor);
+        if (info == null) return;
+        choose("Item en la mano", ChoiceIcons.itemOptions(), info.mainHand() == null ? "" : info.mainHand(),
+                v -> CinematicPlayer.setActorHand(actor, v), null, 28, 28, false);
+    }
+
+    private void chooseEase() {
+        if (selectedKey < 0) return;
+        CinematicPlayer.KeyInfo info = CinematicPlayer.cameraKeyInfo(selectedKey);
+        if (info == null) return;
+        List<ChoiceScreen.Option> o = List.of(
+                new ChoiceScreen.Option("linear", "Lineal (velocidad constante)", ChoiceIcons.ease("linear")),
+                new ChoiceScreen.Option("smooth", "Suave (arranca y frena)", ChoiceIcons.ease("smooth")),
+                new ChoiceScreen.Option("in", "Acelera (arranca lento)", ChoiceIcons.ease("in")),
+                new ChoiceScreen.Option("out", "Frena (llega lento)", ChoiceIcons.ease("out")));
+        choose("Suavizado hacia la siguiente clave", o, info.ease(), v -> selectedKey = CinematicPlayer.setKeyEase(selectedKey, v),
+                null, 150, 84, true);
+    }
+
+    private void chooseEyeLook(double t) {
+        String actor = selectedActor;
+        String[] state = CinematicPlayer.eyeState(actor, t);
+        String[][] looks = {{"front", "Al frente"}, {"left", "Izquierda"}, {"right", "Derecha"}, {"up", "Arriba"}, {"down", "Abajo"}, {"camera", "A la camara"}};
+        List<ChoiceScreen.Option> o = new ArrayList<>();
+        for (String[] l : looks) o.add(new ChoiceScreen.Option(l[0], l[1], ChoiceIcons.eye(l[0], "open")));
+        choose("Hacia donde miran los ojos", o, state[0], v -> CinematicPlayer.setEyeLook(actor, t, v), null, 90, 56, true);
+    }
+
+    private void chooseEyeLids(double t) {
+        String actor = selectedActor;
+        String[] state = CinematicPlayer.eyeState(actor, t);
+        String[][] lids = {{"open", "Abiertos"}, {"half", "Entornados"}, {"closed", "Cerrados"}};
+        List<ChoiceScreen.Option> o = new ArrayList<>();
+        for (String[] l : lids) o.add(new ChoiceScreen.Option(l[0], l[1], ChoiceIcons.eye("front", l[0])));
+        choose("Parpados", o, state[1], v -> CinematicPlayer.setEyeLids(actor, t, v), null, 90, 56, true);
+    }
+
+    private void chooseBone() {
+        List<ChoiceScreen.Option> o = new ArrayList<>();
+        for (String bone : CinematicPlayer.POSE_BONES) o.add(new ChoiceScreen.Option(bone, cap(bone), ChoiceIcons.body(bone, 3)));
+        choose("Hueso", o, CinematicPlayer.POSE_BONES[poseBoneIndex], v -> {
+            for (int i = 0; i < CinematicPlayer.POSE_BONES.length; i++) if (CinematicPlayer.POSE_BONES[i].equals(v)) poseBoneIndex = i;
+        }, null, 84, 84, true);
+    }
+
+    private void chooseFx(String field) {
+        CinematicPlayer.FxInfo f = selectedFx >= 0 ? CinematicPlayer.fxInfo(selectedFx) : null;
+        if (f == null) return;
+        List<ChoiceScreen.Option> o = new ArrayList<>();
+        String selected = "";
+        String title = "";
+        int tw = 84, th = 70;
+        boolean labels = true;
+        switch (field) {
+            case "kind" -> {
+                title = "Tipo de efecto";
+                selected = f.kind();
+                for (String k : CinematicPlayer.FX_KINDS) o.add(new ChoiceScreen.Option(k, fxKindLabel(k), ChoiceIcons.fxKind(k)));
+            }
+            case "shape" -> {
+                title = "Forma de las particulas";
+                selected = f.shape();
+                for (String sh : CinematicPlayer.FX_SHAPES) o.add(new ChoiceScreen.Option(sh, cap(sh), ChoiceIcons.shape(sh)));
+                tw = 90;
+                th = 90;
+            }
+            case "particle" -> {
+                title = "Particula";
+                selected = f.particle();
+                for (String pa : CinematicPlayer.FX_PARTICLES) o.add(new ChoiceScreen.Option(pa, cap(pa), ChoiceIcons.particle(pa)));
+                tw = 78;
+                th = 70;
+            }
+            case "color" -> {
+                title = "Color";
+                selected = String.valueOf(f.color());
+                for (int c : CinematicPlayer.FX_PALETTE) o.add(new ChoiceScreen.Option(String.valueOf(c), String.format("#%06X", c), ChoiceIcons.color(c)));
+                tw = 32;
+                th = 32;
+                labels = false;
+            }
+            case "actor" -> {
+                title = "Pegar el efecto a un actor";
+                selected = f.actor() == null ? "" : f.actor();
+                o.add(new ChoiceScreen.Option("", "Ninguno (queda en el piso)", ChoiceIcons.text("-")));
+                for (String id : CinematicPlayer.actorIdsSorted()) o.add(new ChoiceScreen.Option(id, id, ChoiceIcons.actorFace(id)));
+                tw = 84;
+                th = 70;
+            }
+            default -> {
+                title = "Hueso al que sigue";
+                selected = f.bone() == null ? "" : f.bone();
+                o.add(new ChoiceScreen.Option("", "Ninguno (los pies)", ChoiceIcons.text("-")));
+                for (String bone : CinematicPlayer.POSE_BONES) o.add(new ChoiceScreen.Option(bone, cap(bone), ChoiceIcons.body(bone, 3)));
+                tw = 84;
+                th = 84;
+            }
+        }
+        choose(title, o, selected, v -> selectedFx = CinematicPlayer.setFxChoice(selectedFx, field, v), null, tw, th, labels);
     }
 
     private void openAnimationPicker() {
@@ -1411,7 +1568,7 @@ public class CinematicEditorScreen extends Screen {
                 String field = body.substring(0, body.length() - 1);
                 int sign = (op == '+' || op == '>') ? 1 : -1;
                 switch (field) {
-                    case "kind", "shape", "particle", "color", "actor", "bone" -> selectedFx = CinematicPlayer.cycleFx(selectedFx, field, sign);
+                    case "kind", "shape", "particle", "color", "actor", "bone" -> chooseFx(field);
                     case "t" -> selectedFx = CinematicPlayer.adjustFx(selectedFx, "t", 0.05 * sign);
                     case "d" -> selectedFx = CinematicPlayer.adjustFx(selectedFx, "d", 0.25 * sign);
                     case "radius", "height", "size" -> selectedFx = CinematicPlayer.adjustFx(selectedFx, field, 0.25 * sign);
